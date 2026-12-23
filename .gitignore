@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+.pytest_cache/
+shot*.png
+overlay.png
+difference.png
+side_by_side.png
