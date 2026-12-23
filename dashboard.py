@@ -1,4 +1,6 @@
 import os
+from kivy.animation import Animation
+from kivy.properties import NumericProperty
 from kivy.core.text import Label as CoreLabel
 from kivy.graphics import Color, Line, Mesh, Rectangle, RoundedRectangle, Ellipse, PushMatrix, PopMatrix, Translate, Scale, Rotate
 from kivy.graphics.texture import Texture
@@ -40,6 +42,8 @@ def curve(a, c, b, n=12):
             for t in (i/n for i in range(n+1))]
 
 class Dashboard(Widget):
+    fade = NumericProperty(0)      # 0 = normal, 1 = black
+
     def __init__(self, controller, **kw):
         super().__init__(**kw)
         self.ctl = controller
@@ -50,7 +54,7 @@ class Dashboard(Widget):
         self.temp_tex = gradient([(0, "B50005"), (.5, "56106A"), (1, "0018C0")])
         for name in ("fan", "temp", "clean", "auto", "power"):
             self._send(name)
-        self.bind(pos=self.redraw, size=self.redraw)
+        self.bind(pos=self.redraw, size=self.redraw, fade=self.redraw)
 
     def _send(self, name):
         method = {"fan": "set_fan_speed", "temp": "set_temperature", "clean": "set_auto_clean",
@@ -160,7 +164,29 @@ class Dashboard(Widget):
             self.text("AUTO CLEAN", 303, 569, 16)
             self.text("ON" if self.power else "OFF", 552, 567, 16)
             self.text("AUTO AC", 813, 569, 16)
+            if self.fade > 0:
+                self.box(C.OX, C.OY, C.REF_W, C.REF_H, "000000", a=self.fade)
+            if not self.power:
+                self.text("ON", 552, 567, 16)
             PopMatrix()
+
+    def press_button(self, name):
+        if name == "power":
+            self.power = not self.power
+            self._send("power")
+            Animation.cancel_all(self, "fade")
+            Animation(fade=0 if self.power else 1, duration=1.0).start(self)
+        else:
+            on = not getattr(self, name)
+            setattr(self, name, on)
+            self._send(name)
+            if name == "clean":
+                self.fan = 4 if on else 0
+                self._send("fan")
+            else:
+                self.temp = 22 if on else 16
+                self._send("temp")
+        self.redraw()
 
     def handle(self, x, y, w, h, label, tx, ty, size):
         self.box(x, y, w, h, "34353C", 9, .72)
@@ -174,6 +200,8 @@ class Dashboard(Widget):
 
     def _slide(self, name, y):
         args = (C.FAN_TOP, C.FAN_BOTTOM, 0, 7) if name == "fan" else (C.TEMP_TOP, C.TEMP_BOTTOM, 16, 30)
+        if not self.power:
+            return
         v = value_from_y(y, *args)
         if v != getattr(self, name):
             setattr(self, name, v)
@@ -182,6 +210,8 @@ class Dashboard(Widget):
 
     def on_touch_down(self, touch):
         x, y = self._ref(touch)
+        if not self.power and not (y >= 531 and 433 <= x < 666):
+            return True              # standby: only the ON button responds
         if 140 <= y <= 470 and (300 <= x <= 440 or 685 <= x <= 815):
             name = "fan" if x < 500 else "temp"
             touch.grab(self)
@@ -190,8 +220,8 @@ class Dashboard(Widget):
             return True
         if y >= 531 and 183 <= x <= 929:
             name = "clean" if x < 433 else "power" if x < 666 else "auto"
-            setattr(self, name, not getattr(self, name))
-            self._send(name)
+            self.press_button(name)
+            return True
         elif 238 <= y <= 391 and (x <= 226 or x >= 884):
             side = 0 if x < 500 else 1
             self.seats[side] = (self.seats[side]+1) % 4
