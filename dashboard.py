@@ -1,243 +1,744 @@
+"""Main Kivy dashboard widget adapted for both 480x800 portrait and 800x480 landscape
+5-inch Raspberry Pi DSI TFT capacitive touch displays.
+"""
+
 import os
 from kivy.animation import Animation
-from kivy.properties import NumericProperty
+from kivy.clock import Clock
 from kivy.core.text import Label as CoreLabel
-from kivy.graphics import Color, Line, Mesh, Rectangle, RoundedRectangle, Ellipse, PushMatrix, PopMatrix, Translate, Scale, Rotate
+from kivy.graphics import (
+    Color,
+    Ellipse,
+    Line,
+    Mesh,
+    PopMatrix,
+    PushMatrix,
+    Rectangle,
+    Rotate,
+    RoundedRectangle,
+    Scale,
+    Translate,
+)
 from kivy.graphics.texture import Texture
+from kivy.properties import NumericProperty
 from kivy.uix.widget import Widget
+
 import config as C
-from logic import value_from_y, y_from_value
+from logic import (
+    boot_layer_alphas,
+    clamp,
+    float_from_y,
+    format_temp,
+    pm25_color_hex,
+    pm25_from_fan,
+    y_from_value,
+)
 
-def rgb(h, a=1):
-    return tuple(int(h[i:i+2], 16)/255 for i in (0, 2, 4)) + (a,)
 
-def gradient(stops):
-    """Vertical texture from [(position 0=top..1=bottom, hex)]."""
+def rgb(hex_code, a=1.0):
+    return tuple(int(hex_code[i : i + 2], 16) / 255.0 for i in (0, 2, 4)) + (a,)
+
+
+def vertical_gradient(stops):
+    """Create a 1x256 vertical RGB Texture from [(pos 0=top..1=bottom, 'RRGGBB')]."""
     buf = bytearray()
     for i in range(255, -1, -1):
-        t = i/255
-        for (p, a), (q, b) in zip(stops, stops[1:]):
+        t = i / 255.0
+        for (p, col_a), (q, col_b) in zip(stops, stops[1:]):
             if p <= t <= q:
-                f = (t-p)/(q-p)
-                buf += bytes(int((x+(y-x)*f)*255+.5) for x, y in zip(rgb(a)[:3], rgb(b)[:3]))
+                span = max(q - p, 1e-6)
+                f = (t - p) / span
+                ca, cb = rgb(col_a)[:3], rgb(col_b)[:3]
+                buf += bytes(int((ca[k] + (cb[k] - ca[k]) * f) * 255 + 0.5) for k in range(3))
                 break
     tex = Texture.create(size=(1, 256), colorfmt="rgb")
     tex.blit_buffer(bytes(buf), colorfmt="rgb", bufferfmt="ubyte")
+    tex.wrap = "clamp_to_edge"
     return tex
 
-def Y(y):
-    return C.REF_H - (y - C.OY)
 
-def X(x):
-    return x - C.OX
+def curve(a, ctrl, b, n=14):
+    """Quadratic Bezier polyline from a to b with control point ctrl."""
+    return [
+        tuple((1 - t) ** 2 * a[k] + 2 * (1 - t) * t * ctrl[k] + t * t * b[k] for k in (0, 1))
+        for t in (i / n for i in range(n + 1))
+    ]
 
-def pts(*p):
-    out = []
-    for x, y in p:
-        out += [X(x), Y(y)]
-    return out
-
-def curve(a, c, b, n=12):
-    return [tuple((1-t)**2*a[k] + 2*(1-t)*t*c[k] + t*t*b[k] for k in (0, 1))
-            for t in (i/n for i in range(n+1))]
 
 class Dashboard(Widget):
-    fade = NumericProperty(0)      # 0 = normal, 1 = black
+    """Responsive portrait/landscape Rear Seat AC Control UI for 5-inch Raspberry Pi DSI displays."""
 
-    def __init__(self, controller, **kw):
+    boot = NumericProperty(0.0)         # 0.0 = pure black, 1.0 = full OLED brightness (staged ignition)
+    fan_pos = NumericProperty(0.0)      # continuous fan position [0.0 .. 7.0] for silky sliding
+    temp_pos = NumericProperty(22.5)    # continuous temp position [19.0 .. 28.0]
+    pm25_pos = NumericProperty(20.0)    # continuous PM2.5 reading strictly in [20.0 .. 100.0]
+
+    def __init__(self, controller, skip_boot_anim=False, **kw):
         super().__init__(**kw)
         self.ctl = controller
-        self.fan, self.temp = 7, 18
-        self.power, self.clean, self.auto = True, False, True
-        self.seats = [2, 3]
-        self.fan_tex = gradient([(0, "D8DEFC"), (.3, "AEB4CC"), (1, "14151A")])
-        self.temp_tex = gradient([(0, "B50005"), (.5, "56106A"), (1, "0018C0")])
-        for name in ("fan", "temp", "clean", "auto", "power"):
-            self._send(name)
-        self.bind(pos=self.redraw, size=self.redraw, fade=self.redraw)
 
-    def _send(self, name):
-        method = {"fan": "set_fan_speed", "temp": "set_temperature", "clean": "set_auto_clean",
-                  "auto": "set_auto_ac", "power": "set_power"}[name]
-        getattr(self.ctl, method)(getattr(self, name))
+        self.power = C.INIT_POWER
+        self.clean = C.INIT_AUTO_CLEAN
+        self.auto = C.INIT_AUTO_AC
+        self.seats = list(C.INIT_SEATS)
 
-    def _transform(self):
-        s = min(self.width/C.REF_W, self.height/C.REF_H)
-        return s, self.x+(self.width-C.REF_W*s)/2, self.y+(self.height-C.REF_H*s)/2
+        self.fan_pos = float(C.INIT_FAN)
+        self.temp_pos = float(C.INIT_TEMP)
+        self.pm25_pos = float(clamp(C.PM25_DEMO, C.PM25_MIN, C.PM25_MAX))
 
-    def line(self, p, color="FFFFFF", a=1, w=1):
+        self._label_cache = {}
+        self._demo_event = None
+        self._demo_elapsed = 0.0
+        self._cur_ref_w = C.REF_W
+        self._cur_ref_h = C.REF_H
+
+        # Precomputed gradient textures (zero per-frame allocation on Raspberry Pi GPU)
+        self.fan_tex = vertical_gradient([
+            (0.00, "D7DAFE"),
+            (0.32, "AEB0CB"),
+            (0.66, "5C5E6B"),
+            (1.00, "14151A"),
+        ])
+        self.temp_tex = vertical_gradient([
+            (0.00, "9A000D"),
+            (0.24, "8C001D"),
+            (0.48, "5A0052"),
+            (0.76, "230F93"),
+            (1.00, "0417B7"),
+        ])
+
+        self._sync_controller()
+        self.bind(
+            pos=self.redraw,
+            size=self.redraw,
+            boot=self.redraw,
+            fan_pos=self._on_fan_pos,
+            temp_pos=self._on_temp_pos,
+            pm25_pos=self._on_pm25_pos,
+        )
+
+        if skip_boot_anim:
+            self.boot = 1.0
+        else:
+            # Staged automotive ignition fade-in matching reference video (00:00 -> 00:04)
+            self.replay_startup()
+
+    def _is_landscape(self):
+        return self.width > self.height
+
+    def _layout(self):
+        """Return active orientation geometry dictionary."""
+        if self._is_landscape():
+            return {
+                "landscape": True,
+                "w": C.LAND_W,
+                "h": C.LAND_H,
+                "pm_cx": 400.0,
+                "pm_y": 62.0,
+                "pm_val_y": 95.0,
+                "pm_size": 24,
+                "fan_cx": C.LAND_FAN_CX,
+                "fan_bar_top": 146.0,
+                "fan_bar_bot": 362.0,
+                "fan_bar_tw": 34.0,
+                "fan_bar_bw": 14.0,
+                "fan_top": C.LAND_FAN_TOP,
+                "fan_bot": C.LAND_FAN_BOTTOM,
+                "fan_hi_icon": (C.LAND_FAN_CX, 118.0, 17.5),
+                "fan_lo_icon": (C.LAND_FAN_CX, 386.0, 11.0),
+                "fan_handle": (82.0, 42.0, 20),
+                "temp_cx": C.LAND_TEMP_CX,
+                "temp_bar_top": 146.0,
+                "temp_bar_bot": 362.0,
+                "temp_bar_w": 38.0,
+                "temp_top": C.LAND_TEMP_TOP,
+                "temp_bot": C.LAND_TEMP_BOTTOM,
+                "temp_hi_y": 118.0,
+                "temp_lo_y": 386.0,
+                "temp_handle": (88.0, 42.0, 19),
+                "bar_y": 416.0,
+                "btn_div1": 266.0,
+                "btn_div2": 534.0,
+                "btn_led_y": 436.0,
+                "btn_txt_y": 456.0,
+                "btn_centers": (133.0, 400.0, 667.0),
+                "seat_y_top": 176.0,
+                "seat_y_bot": 334.0,
+                "seat_box_h_min": 166.0,
+                "seat_box_h_max": 344.0,
+                "seat_w": 132.0,
+            }
+        return {
+            "landscape": False,
+            "w": C.REF_W,
+            "h": C.REF_H,
+            "pm_cx": 240.0,
+            "pm_y": 86.0,
+            "pm_val_y": 118.0,
+            "pm_size": 26,
+            "fan_cx": C.FAN_CX,
+            "fan_bar_top": 238.0,
+            "fan_bar_bot": 595.0,
+            "fan_bar_tw": 38.0,
+            "fan_bar_bw": 14.0,
+            "fan_top": C.FAN_TOP,
+            "fan_bot": C.FAN_BOTTOM,
+            "fan_hi_icon": (C.FAN_CX, 200.0, 19.0),
+            "fan_lo_icon": (C.FAN_CX, 620.0, 11.5),
+            "fan_handle": (82.0, 44.0, 21),
+            "temp_cx": C.TEMP_CX,
+            "temp_bar_top": 240.0,
+            "temp_bar_bot": 597.0,
+            "temp_bar_w": 41.0,
+            "temp_top": C.TEMP_TOP,
+            "temp_bot": C.TEMP_BOTTOM,
+            "temp_hi_y": 206.0,
+            "temp_lo_y": 626.0,
+            "temp_handle": (84.0, 44.0, 19),
+            "bar_y": 732.0,
+            "btn_div1": 160.0,
+            "btn_div2": 320.0,
+            "btn_led_y": 753.0,
+            "btn_txt_y": 771.0,
+            "btn_centers": (80.0, 240.0, 400.0),
+            "seat_y_top": 338.0,
+            "seat_y_bot": 464.0,
+            "seat_box_h_min": 330.0,
+            "seat_box_h_max": 474.0,
+            "seat_w": 108.0,
+        }
+
+    def _to_y(self, y, h):
+        return h - y
+
+    def _horizontal_alpha_line(self, x0, x1, y, h, max_alpha=0.85, thickness=1.2, steps=28):
+        step_w = (x1 - x0) / steps
+        for i in range(steps):
+            mid = (i + 0.5) / steps
+            edge = min(mid / 0.18, (1.0 - mid) / 0.18, 1.0)
+            alpha = max_alpha * edge
+            if alpha > 0.01:
+                Color(1, 1, 1, alpha)
+                Line(points=[x0 + i * step_w, self._to_y(y, h), x0 + (i + 1) * step_w, self._to_y(y, h)], width=thickness)
+
+    def _sync_controller(self):
+        self.ctl.set_fan_speed(int(round(self.fan_pos)))
+        self.ctl.set_temperature(round(self.temp_pos, 1))
+        self.ctl.set_pm25(self.pm25_pos)
+        self.ctl.set_auto_clean(self.clean)
+        self.ctl.set_auto_ac(self.auto)
+        self.ctl.set_power(self.power)
+        self.ctl.set_seat_level(0, self.seats[0])
+        self.ctl.set_seat_level(1, self.seats[1])
+
+    def _on_fan_pos(self, *_):
+        self.ctl.set_fan_speed(int(round(self.fan_pos)))
+        self.redraw()
+
+    def _on_temp_pos(self, *_):
+        self.ctl.set_temperature(round(self.temp_pos, 1))
+        self.redraw()
+
+    def _on_pm25_pos(self, *_):
+        self.ctl.set_pm25(clamp(self.pm25_pos, C.PM25_MIN, C.PM25_MAX))
+        self.redraw()
+
+    def replay_startup(self):
+        """Replay the staggered multi-layer startup animation matching the ref video."""
+        self.power = True
+        self.ctl.set_power(True)
+        Animation.cancel_all(self, "boot")
+        self.boot = 0.0
+        Animation(boot=1.0, duration=C.BOOT_FADE_DURATION, t="in_out_cubic").start(self)
+
+    def _animate_fan_to(self, target_fan, duration=None):
+        """Smoothly glide the fan slider and linked PM2.5 reading (20..100)."""
+        target_fan = clamp(float(target_fan), C.FAN_MIN, C.FAN_MAX)
+        target_pm = pm25_from_fan(target_fan, C.FAN_MIN, C.FAN_MAX, C.PM25_MIN, C.PM25_MAX)
+        dist = abs(target_fan - self.fan_pos) / max(C.FAN_MAX - C.FAN_MIN, 1)
+        dur = duration if duration is not None else max(0.18, C.FAN_SWEEP_DURATION * dist)
+        Animation.cancel_all(self, "fan_pos", "pm25_pos")
+        Animation(fan_pos=target_fan, duration=dur, t="out_cubic").start(self)
+        Animation(pm25_pos=target_pm, duration=dur, t="out_cubic").start(self)
+
+    def _animate_temp_to(self, target_temp, duration=C.TEMP_SWEEP_DURATION):
+        target_temp = round(clamp(float(target_temp), C.TEMP_MIN, C.TEMP_MAX), 1)
+        Animation.cancel_all(self, "temp_pos")
+        Animation(temp_pos=target_temp, duration=duration, t="out_cubic").start(self)
+
+    def start_demo_sequence(self):
+        """Optional scripted walkthrough mirroring the reference video timeline."""
+        self._stop_demo()
+        self.power = True
+        self.clean = True
+        self.auto = True
+        self.seats = [0, 2]
+        self.boot = 1.0
+        self.fan_pos = 0.0
+        self.pm25_pos = 20.0
+        self.temp_pos = 22.5
+        self._sync_controller()
+        self._demo_elapsed = 0.0
+        self._demo_event = Clock.schedule_interval(self._tick_demo, 1.0 / C.TARGET_FPS)
+
+    def _stop_demo(self):
+        if self._demo_event is not None:
+            self._demo_event.cancel()
+            self._demo_event = None
+
+    def _tick_demo(self, dt):
+        self._demo_elapsed += dt
+        t = self._demo_elapsed
+        if t < 0.8:
+            pass
+        elif t < 2.8:
+            f = (t - 0.8) / 2.0
+            self.fan_pos = 7.0 * f
+            self.pm25_pos = pm25_from_fan(self.fan_pos, C.FAN_MIN, C.FAN_MAX, C.PM25_MIN, C.PM25_MAX)
+            if self.fan_pos >= 5.5 and self.seats[0] != 2:
+                self.seats[0] = 2
+                self.ctl.set_seat_level(0, 2)
+        elif t < 4.6:
+            self.fan_pos = 7.0
+            self.pm25_pos = 100.0
+        elif t < 8.0:
+            f = (t - 4.6) / 3.4
+            self.fan_pos = 7.0 - 2.0 * f
+            self.pm25_pos = 100.0 - 30.0 * f
+        elif t < 10.2:
+            f = (t - 8.0) / 2.2
+            self.temp_pos = 22.5 + (28.0 - 22.5) * f
+        elif t < 12.8:
+            f = (t - 10.2) / 2.6
+            self.temp_pos = 28.0 - (28.0 - 19.0) * f
+        elif t < 15.2:
+            f = (t - 12.8) / 2.4
+            self.temp_pos = 19.0 + (22.5 - 19.0) * f
+        else:
+            self.temp_pos = 22.5
+            self.fan_pos = 5.0
+            self.pm25_pos = 70.0
+            self._stop_demo()
+
+    def _transform(self, L):
+        w, h = L["w"], L["h"]
+        s = min(self.width / w, self.height / h)
+        return (
+            s,
+            self.x + (self.width - w * s) / 2.0,
+            self.y + (self.height - h * s) / 2.0,
+        )
+
+    def _line(self, p, h, color="FFFFFF", a=1.0, w=1.2):
+        if a <= 0.005:
+            return
         Color(*rgb(color, a))
-        Line(points=pts(*p), width=w)
+        out = []
+        for x, y in p:
+            out.extend([x, self._to_y(y, h)])
+        Line(points=out, width=w)
 
-    def box(self, x, y, w, h, color, r=0, a=1):
+    def _box(self, x, y, bw, bh, h, color, r=0, a=1.0):
+        if a <= 0.005:
+            return
         Color(*rgb(color, a))
-        RoundedRectangle(pos=(X(x), Y(y+h)), size=(w, h), radius=[r])
+        RoundedRectangle(pos=(x, self._to_y(y + bh, h)), size=(bw, bh), radius=[r])
 
-    def quad(self, p, tex):
-        Color(1, 1, 1, 1)
-        top, bot = p[0][1], p[2][1]
+    def _quad(self, p, h, tex, a=1.0):
+        if a <= 0.005:
+            return
+        Color(1, 1, 1, a)
+        top_y, bot_y = p[0][1], p[2][1]
+        span = max(bot_y - top_y, 1e-6)
         v = []
         for x, y in p:
-            v += [X(x), Y(y), .5, (bot-y)/(bot-top)]
+            v.extend([x, self._to_y(y, h), 0.5, (bot_y - y) / span])
         Mesh(vertices=v, indices=[0, 1, 2, 3], mode="triangle_fan", texture=tex)
 
-    def text(self, s, cx, cy, size, color="FFFFFF"):
-        kw = {"font_name": C.FONT} if os.path.exists(C.FONT) else {}
-        lab = CoreLabel(text=s, font_size=size, **kw)
-        lab.refresh()
-        w, h = lab.texture.size
-        Color(*rgb(color))
-        Rectangle(texture=lab.texture, pos=(X(cx)-w/2, Y(cy)-h/2), size=(w, h))
+    def _get_label_tex(self, text, size, bold=False):
+        key = (text, int(size), bold)
+        tex = self._label_cache.get(key)
+        if tex is None:
+            kw = {"font_name": C.FONT} if os.path.exists(C.FONT) else {}
+            lab = CoreLabel(text=text, font_size=size, bold=bold, **kw)
+            lab.refresh()
+            tex = lab.texture
+            if len(self._label_cache) > 256:
+                self._label_cache.clear()
+            self._label_cache[key] = tex
+        return tex
 
-    def fan_icon(self, cx, cy, r):
+    def _text(self, s, cx, cy, h, size, color="FFFFFF", a=1.0, bold=False):
+        if a <= 0.005:
+            return
+        tex = self._get_label_tex(s, size, bold=bold)
+        tw, th = tex.size
+        Color(*rgb(color, a))
+        Rectangle(texture=tex, pos=(cx - tw / 2.0, self._to_y(cy, h) - th / 2.0), size=(tw, th))
+
+    def _fan_icon(self, cx, cy, r, h, a=1.0):
+        if a <= 0.005:
+            return
         PushMatrix()
-        Translate(X(cx), Y(cy))
+        Translate(cx, self._to_y(cy, h))
         for _ in range(4):
-            Color(1, 1, 1, 1)
-            Ellipse(pos=(-r*.12, r*.12), size=(r*.58, r*.88))
-            Ellipse(pos=(-r*.45, r*.5), size=(r*.7, r*.5))
+            Color(1, 1, 1, a)
+            Ellipse(pos=(-r * 0.14, r * 0.10), size=(r * 0.62, r * 0.90))
+            Ellipse(pos=(-r * 0.42, r * 0.44), size=(r * 0.72, r * 0.52))
             Rotate(angle=90, axis=(0, 0, 1))
-        Ellipse(pos=(-r*.34, -r*.34), size=(r*.68, r*.68))
-        Color(0, 0, 0, 1)
-        Ellipse(pos=(-r*.17, -r*.17), size=(r*.34, r*.34))
+        Color(1, 1, 1, a)
+        Ellipse(pos=(-r * 0.30, -r * 0.30), size=(r * 0.60, r * 0.60))
+        Color(0, 0, 0, 1.0)
+        Ellipse(pos=(-r * 0.15, -r * 0.15), size=(r * 0.30, r * 0.30))
         PopMatrix()
 
+    def _seat_icon(self, w, h, cy_offset=0.0, x_shift=0.0, mirror=False, a=1.0):
+        if a <= 0.005:
+            return
+
+        def mx(x):
+            xx = x + x_shift
+            return w - xx if mirror else xx
+
+        Color(1, 1, 1, a)
+        back_pts = [
+            (37.5, 386.0 + cy_offset),
+            (41.0, 383.0 + cy_offset),
+            (44.5, 385.5 + cy_offset),
+            (49.5, 405.0 + cy_offset),
+            (43.5, 412.0 + cy_offset),
+            (41.5, 410.0 + cy_offset),
+        ]
+        seat_pts = [
+            (43.0, 404.5 + cy_offset),
+            (68.5, 404.5 + cy_offset),
+            (71.5, 408.5 + cy_offset),
+            (68.5, 412.5 + cy_offset),
+            (43.5, 412.5 + cy_offset),
+        ]
+        for poly in (back_pts, seat_pts):
+            cx = sum(p[0] for p in poly) / len(poly)
+            cy = sum(p[1] for p in poly) / len(poly)
+            v = [mx(cx), self._to_y(cy, h), 0, 0]
+            for px, py in poly + [poly[0]]:
+                v.extend([mx(px), self._to_y(py, h), 0, 0])
+            Mesh(vertices=v, indices=list(range(len(v) // 4)), mode="triangle_fan")
+
+    def _handle(self, cx, cy, bw, bh, h, label, font_size, a=1.0):
+        if a <= 0.005:
+            return
+        x, y = cx - bw / 2.0, cy - bh / 2.0
+        self._box(x, y, bw, bh, h, "26272E", r=7, a=0.84 * a)
+        Color(1, 1, 1, 0.16 * a)
+        Line(rounded_rectangle=(x - 1, self._to_y(y + bh + 1, h), bw + 2, bh + 2, 8), width=1.6)
+        Color(1, 1, 1, 0.96 * a)
+        Line(rounded_rectangle=(x, self._to_y(y + bh, h), bw, bh, 7), width=1.25)
+        self._text(label, cx, cy, h, font_size, "FFFFFF", a=a)
+
+    def _draw_glass_frame(self, L, a):
+        if a <= 0.005:
+            return
+        w, h = L["w"], L["h"]
+        if L["landscape"]:
+            for i in range(14):
+                ga = 0.14 * (1.0 - i / 14.0) ** 1.4 * a
+                self._horizontal_alpha_line(86, w - 86, 26 + i, h, max_alpha=ga, thickness=1.0, steps=24)
+            for i in range(16):
+                ga = 0.24 * (1.0 - i / 16.0) ** 1.4 * a
+                self._horizontal_alpha_line(60, w - 60, 402 - i, h, max_alpha=ga, thickness=1.0, steps=24)
+            top_l = curve((38, 66), (56, 26), (104, 25))
+            top_r = curve((w - 104, 25), (w - 56, 26), (w - 38, 66))
+            self._line(top_l + top_r, h, "FFFFFF", a=0.82 * a, w=1.4)
+            self._line([(0, 102), (38, 66)], h, "FFFFFF", a=0.22 * a, w=1.1)
+            self._line([(w - 38, 66), (w, 102)], h, "FFFFFF", a=0.22 * a, w=1.1)
+
+            bot_l = curve((0, 368), (28, 401), (72, 402))
+            bot_r = curve((w - 72, 402), (w - 28, 401), (w, 368))
+            self._line(bot_l + bot_r, h, "FFFFFF", a=0.84 * a, w=1.4)
+        else:
+            for i in range(18):
+                ga = 0.15 * (1.0 - i / 18.0) ** 1.4 * a
+                self._horizontal_alpha_line(46, 434, 48 + i, h, max_alpha=ga, thickness=1.0, steps=20)
+            for i in range(20):
+                ga = 0.25 * (1.0 - i / 20.0) ** 1.4 * a
+                self._horizontal_alpha_line(22, 458, 691 - i, h, max_alpha=ga, thickness=1.0, steps=20)
+
+            top_left = curve((22, 92), (38, 48), (74, 47))
+            top_right = curve((406, 47), (442, 48), (458, 92))
+            self._line(top_left + top_right, h, "FFFFFF", a=0.82 * a, w=1.4)
+            self._line([(0, 128), (22, 92)], h, "FFFFFF", a=0.22 * a, w=1.1)
+            self._line([(458, 92), (480, 128)], h, "FFFFFF", a=0.22 * a, w=1.1)
+
+            bot_left = curve((0, 660), (20, 691), (48, 692))
+            bot_right = curve((432, 692), (460, 691), (480, 660))
+            self._line(bot_left + bot_right, h, "FFFFFF", a=0.84 * a, w=1.4)
+
+    def _draw_seat_panels(self, L, frame_a, controls_a, labels_a):
+        w, h = L["w"], L["h"]
+        is_land = L["landscape"]
+        for side in (0, 1):
+            mirror = side == 1
+
+            def mx(x):
+                return w - x if mirror else x
+
+            if is_land:
+                panel = (
+                    [(-4, 178), (94, 178)]
+                    + curve((94, 178), (108, 178), (112, 194))
+                    + [(138, 316)]
+                    + curve((138, 316), (141, 330), (126, 332))
+                    + [(-4, 332)]
+                )
+                cy_off = -146.0
+                x_shift = 28.0
+                sq_x = w - 34 if mirror else 18
+                sq_size = 16
+                sq_ys = (288, 250, 212)
+            else:
+                panel = (
+                    [(-4, 338), (62, 338)]
+                    + curve((62, 338), (73, 338), (76, 350))
+                    + [(98, 452)]
+                    + curve((98, 452), (100, 463), (88, 464))
+                    + [(-4, 464)]
+                )
+                cy_off = 0.0
+                x_shift = 0.0
+                sq_x = w - 25 if mirror else 12
+                sq_size = 13
+                sq_ys = (423, 393, 363)
+
+            self._line([(mx(x), y) for x, y in panel], h, "FFFFFF", a=0.72 * frame_a, w=1.2)
+            self._seat_icon(w, h, cy_offset=cy_off, x_shift=x_shift, mirror=mirror, a=labels_a)
+
+            for idx, sq_y in enumerate(sq_ys):
+                active = idx < self.seats[side]
+                if active:
+                    self._box(sq_x - 2, sq_y - 2, sq_size + 4, sq_size + 4, h, "0A63F5", r=4, a=0.28 * labels_a)
+                self._box(
+                    sq_x,
+                    sq_y,
+                    sq_size,
+                    sq_size,
+                    h,
+                    "0A63F5" if active else "2C2C2C",
+                    r=2.5 if is_land else 2.0,
+                    a=labels_a if active else controls_a,
+                )
+
+    def _draw_bottom_bar(self, L, controls_a, labels_a):
+        w, h = L["w"], L["h"]
+        bar_y = L["bar_y"]
+        d1, d2 = L["btn_div1"], L["btn_div2"]
+        c_left, c_mid, c_right = L["btn_centers"]
+        led_y, txt_y = L["btn_led_y"], L["btn_txt_y"]
+
+        self._horizontal_alpha_line(18, w - 18, bar_y, h, max_alpha=0.85 * labels_a, thickness=1.1, steps=28)
+        for dx in (d1, d2):
+            self._line([(dx, bar_y + 4), (dx, h - 14)], h, "FFFFFF", a=0.72 * labels_a, w=1.1)
+
+        led_w = 56 if L["landscape"] else 46
+        for cx, active in ((c_left, self.clean), (c_right, self.auto)):
+            if active:
+                self._box(cx - led_w / 2.0 - 2, led_y - 2, led_w + 4, 9, h, "10FF14", r=4, a=0.24 * labels_a)
+            self._box(cx - led_w / 2.0, led_y, led_w, 5, h, "10FF14" if active else "444444", r=2, a=labels_a)
+
+        self._text("AUTO CLEAN", c_left, txt_y, h, 14 if L["landscape"] else 13, "FFFFFF", a=(0.94 if self.clean else 0.65) * labels_a)
+        power_label = "OFF" if self.power else "ON"
+        power_alpha = max(0.65 if not self.power else 0.0, 0.96 * max(controls_a * 0.55, labels_a))
+        self._text(power_label, c_mid, txt_y, h, 16 if L["landscape"] else 15, "FFFFFF", a=power_alpha)
+        self._text("AUTO AC", c_right, txt_y, h, 14 if L["landscape"] else 13, "FFFFFF", a=(0.94 if self.auto else 0.65) * labels_a)
+
     def redraw(self, *_):
-        s, ox, oy = self._transform()
+        L = self._layout()
+        w, h = L["w"], L["h"]
+        s, ox, oy = self._transform(L)
+        frame_a, controls_a, labels_a = boot_layer_alphas(self.boot)
+
         self.canvas.clear()
         with self.canvas:
             Color(0, 0, 0, 1)
             Rectangle(pos=self.pos, size=self.size)
+
             PushMatrix()
             Translate(ox, oy, 0)
             Scale(s, s, 1)
-            # glass panel: soft glows, then silver edges
-            for i in range(14):
-                self.box(215, 80+i, 680, 1, "FFFFFF", a=.09*(1-i/14))
-                self.box(318, 512-i, 472, 1, "FFFFFF", a=.22*(1-i/14))
-            self.line([(106,161),(155,98)], a=.3)
-            self.line(curve((155,98),(172,79),(197,79)) + curve((915,79),(940,79),(955,98)), a=.75)
-            self.line([(955,98),(1005,160)], a=.3)
-            self.line([(228,431),(262,465)], a=.25)
-            self.line([(884,428),(848,465)], a=.25)
-            self.line([(262,465)] + curve((295,498),(310,514),(330,514))
-                      + curve((778,514),(800,514),(815,498)) + [(848,465)], a=.7)
-            # seat panels, drawn once and mirrored
-            for m in (lambda x: x, lambda x: 1111-x):
-                p = ([(92,238),(174,238)] + curve((174,238),(194,238),(197,254))
-                     + [(226,383)] + curve((226,383),(228,391),(219,391)) + [(92,391)])
-                self.line([(m(x), y) for x, y in p], a=.8)
-                back = [(151,294),(155,290),(160,291),(165,314),(192,317),(196,322),(192,332),(157,332)]
-                Color(1, 1, 1, 1)
-                v = []
-                for x, y in [(160,320)] + back + [back[0]]:
-                    v += [X(m(x)), Y(y), 0, 0]
-                Mesh(vertices=v, indices=list(range(len(v)//4)), mode="triangle_fan")
-            for side, x in enumerate((115, 977)):
-                for i, y in enumerate((340, 307, 273)):
-                    self.box(x, y, 18, 18, "0866FF" if i < self.seats[side] else "333333", 2)
-            # fan slider
-            self.quad([(345,153),(392,153),(374,462),(361,462)], self.fan_tex)
-            self.fan_icon(366, 124, 25)
-            self.fan_icon(366, 481, 15)
-            fy = y_from_value(self.fan, C.FAN_TOP, C.FAN_BOTTOM, 0, 7)
-            self.handle(316, fy-28.5, 106, 57, "%d" % self.fan, 368, fy-3, 22)
-            # temperature slider
-            self.quad([(724,141),(773,141),(773,463),(724,463)], self.temp_tex)
-            self.line([(724,123),(749,102),(774,123)], "D01818")
-            self.line([(724,478),(749,498),(774,478)], "1830B0")
-            ty = y_from_value(self.temp, C.TEMP_TOP, C.TEMP_BOTTOM, 16, 30)
-            self.handle(695, ty-29, 108, 58, "%d° C" % self.temp, 749, ty-1, 20)
-            # PM2.5
-            pm = self.ctl.get_pm25()
-            color = "777777" if not self.power else ("00E640" if pm <= C.PM25_GOOD_MAX else "D0121B")
-            self.text("PM 2.5", 555, 290, 31)
-            self.text(str(pm), 557, 335, 31, color)
-            # bottom panel
-            self.line([(106,591),(183,535)], a=.4)
-            self.line(curve((183,535),(188,531),(196,531)) + curve((916,531),(924,531),(929,535)), a=.8)
-            self.line([(929,535),(1005,591)], a=.4)
-            for x in (433, 666):
-                self.line([(x,544),(x,589)], a=.8)
-            self.box(277, 548, 54, 7, "15F028" if self.clean else "444444", 2)
-            self.box(787, 548, 54, 7, "15F028" if self.auto else "444444", 2)
-            self.text("AUTO CLEAN", 303, 569, 16)
-            self.text("ON" if self.power else "OFF", 552, 567, 16)
-            self.text("AUTO AC", 813, 569, 16)
-            if self.fade > 0:
-                self.box(C.OX, C.OY, C.REF_W, C.REF_H, "000000", a=self.fade)
-            if not self.power:
-                self.text("ON", 552, 567, 16)
+
+            # Stage 1: outer glass frame arches & glows
+            self._draw_glass_frame(L, frame_a)
+
+            # Stage 3: PM 2.5 readout (strictly clamped within 20..100)
+            pm = int(round(clamp(self.pm25_pos, C.PM25_MIN, C.PM25_MAX)))
+            pm_hex = pm25_color_hex(pm, power=self.power, good_max=C.PM25_GOOD_MAX)
+            self._text("PM 2.5", L["pm_cx"], L["pm_y"], h, L["pm_size"], "FFFFFF", a=labels_a)
+            self._text(str(pm), L["pm_cx"], L["pm_val_y"], h, L["pm_size"], pm_hex, a=labels_a, bold=True)
+
+            # Seat panels
+            self._draw_seat_panels(L, frame_a, controls_a, labels_a)
+
+            # Fan slider bar (Stage 1), icons & smooth handle (Stage 2)
+            fcx = L["fan_cx"]
+            ft, fb = L["fan_bar_top"], L["fan_bar_bot"]
+            ftw, fbw = L["fan_bar_tw"] / 2.0, L["fan_bar_bw"] / 2.0
+            self._quad([(fcx - ftw, ft), (fcx + ftw, ft), (fcx + fbw, fb), (fcx - fbw, fb)], h, self.fan_tex, a=frame_a)
+            hx, hy, hr = L["fan_hi_icon"]
+            lx, ly, lr = L["fan_lo_icon"]
+            self._fan_icon(hx, hy, hr, h, a=controls_a)
+            self._fan_icon(lx, ly, lr, h, a=controls_a)
+            fy = y_from_value(self.fan_pos, L["fan_top"], L["fan_bot"], C.FAN_MIN, C.FAN_MAX)
+            fhw, fhh, fhs = L["fan_handle"]
+            self._handle(fcx, fy, fhw, fhh, h, str(int(round(self.fan_pos))), fhs, a=controls_a)
+
+            # Temperature slider bar (Stage 1), chevrons & handle (Stage 2)
+            tcx = L["temp_cx"]
+            tt, tb = L["temp_bar_top"], L["temp_bar_bot"]
+            thw = L["temp_bar_w"] / 2.0
+            self._quad([(tcx - thw, tt), (tcx + thw, tt), (tcx + thw, tb), (tcx - thw, tb)], h, self.temp_tex, a=frame_a)
+            self._line([(tcx - 20, L["temp_hi_y"] + 8), (tcx, L["temp_hi_y"] - 8), (tcx + 20, L["temp_hi_y"] + 8)], h, "B50A18", a=0.95 * controls_a, w=1.7)
+            self._line([(tcx - 20, L["temp_lo_y"] - 8), (tcx, L["temp_lo_y"] + 8), (tcx + 20, L["temp_lo_y"] - 8)], h, "1428C8", a=0.95 * controls_a, w=1.7)
+            ty = y_from_value(self.temp_pos, L["temp_top"], L["temp_bot"], C.TEMP_MIN, C.TEMP_MAX)
+            thw_b, thh_b, ths_b = L["temp_handle"]
+            self._handle(tcx, ty, thw_b, thh_b, h, format_temp(self.temp_pos), ths_b, a=controls_a)
+
+            # Bottom control bar (Stage 3 + persistent wake ON label when powered off)
+            self._draw_bottom_bar(L, controls_a, labels_a)
+
             PopMatrix()
 
     def press_button(self, name):
+        self._stop_demo()
         if name == "power":
             self.power = not self.power
-            self._send("power")
-            Animation.cancel_all(self, "fade")
-            Animation(fade=0 if self.power else 1, duration=1.0).start(self)
-        else:
-            on = not getattr(self, name)
-            setattr(self, name, on)
-            self._send(name)
-            if name == "clean":
-                self.fan = 4 if on else 0
-                self._send("fan")
+            self.ctl.set_power(self.power)
+            Animation.cancel_all(self, "boot")
+            if self.power:
+                Animation(boot=1.0, duration=C.BOOT_FADE_DURATION, t="in_out_cubic").start(self)
             else:
-                self.temp = 22 if on else 16
-                self._send("temp")
-        self.redraw()
-
-    def handle(self, x, y, w, h, label, tx, ty, size):
-        self.box(x, y, w, h, "34353C", 9, .72)
-        Color(1, 1, 1, 1)
-        Line(rounded_rectangle=(X(x), Y(y+h), w, h, 9), width=1.2)
-        self.text(label, tx, ty, size)
-
-    def _ref(self, touch):
-        s, ox, oy = self._transform()
-        return (touch.x-ox)/s + C.OX, C.REF_H - (touch.y-oy)/s + C.OY
-
-    def _slide(self, name, y):
-        args = (C.FAN_TOP, C.FAN_BOTTOM, 0, 7) if name == "fan" else (C.TEMP_TOP, C.TEMP_BOTTOM, 16, 30)
-        if not self.power:
-            return
-        v = value_from_y(y, *args)
-        if v != getattr(self, name):
-            setattr(self, name, v)
-            self._send(name)
+                Animation(boot=0.0, duration=C.POWER_FADE_DURATION, t="out_quad").start(self)
+            self.redraw()
+        elif name == "clean":
+            self.clean = not self.clean
+            self.ctl.set_auto_clean(self.clean)
+            if self.clean and self.pm25_pos >= 40 and self.fan_pos < 4:
+                self._animate_fan_to(4)
+            self.redraw()
+        elif name == "auto":
+            self.auto = not self.auto
+            self.ctl.set_auto_ac(self.auto)
+            if self.auto:
+                self._animate_temp_to(22.5)
             self.redraw()
 
-    def on_touch_down(self, touch):
-        x, y = self._ref(touch)
-        if not self.power and not (y >= 531 and 433 <= x < 666):
-            return True              # standby: only the ON button responds
-        if 140 <= y <= 470 and (300 <= x <= 440 or 685 <= x <= 815):
-            name = "fan" if x < 500 else "temp"
-            touch.grab(self)
-            touch.ud["slider"] = name
-            self._slide(name, y)
-            return True
-        if y >= 531 and 183 <= x <= 929:
-            name = "clean" if x < 433 else "power" if x < 666 else "auto"
-            self.press_button(name)
-            return True
-        elif 238 <= y <= 391 and (x <= 226 or x >= 884):
-            side = 0 if x < 500 else 1
-            self.seats[side] = (self.seats[side]+1) % 4
+    def _ref(self, touch, L):
+        s, ox, oy = self._transform(L)
+        return (touch.x - ox) / s, L["h"] - (touch.y - oy) / s
+
+    def _slide(self, name, y, L):
+        if not self.power:
+            return
+        if name == "fan":
+            pos = float_from_y(y, L["fan_top"], L["fan_bot"], C.FAN_MIN, C.FAN_MAX)
+            self.fan_pos = pos
+            self.pm25_pos = pm25_from_fan(pos, C.FAN_MIN, C.FAN_MAX, C.PM25_MIN, C.PM25_MAX)
         else:
-            return False
-        self.redraw()
-        return True
+            pos = float_from_y(y, L["temp_top"], L["temp_bot"], C.TEMP_MIN, C.TEMP_MAX)
+            self.temp_pos = round(pos, 1)
+
+    def on_touch_down(self, touch):
+        L = self._layout()
+        x, y = self._ref(touch, L)
+        pad = C.TOUCH_PAD
+        d1, d2 = L["btn_div1"], L["btn_div2"]
+
+        # Standby: only center ON button responds
+        if not self.power:
+            if y >= L["bar_y"] - 8 and d1 <= x <= d2:
+                self.press_button("power")
+            return True
+
+        fcx, tcx = L["fan_cx"], L["temp_cx"]
+        _, fhi_y, _ = L["fan_hi_icon"]
+        _, flo_y, _ = L["fan_lo_icon"]
+
+        # Upper (big) fan icon -> smooth glide to highest (7) & PM2.5 -> 100
+        if abs(x - fcx) <= 44 + pad * 0.5 and abs(y - fhi_y) <= 28:
+            self._stop_demo()
+            self._animate_fan_to(C.FAN_MAX, duration=C.FAN_SWEEP_DURATION)
+            return True
+
+        # Lower (small) fan icon -> smooth return to default (0) & PM2.5 -> 20
+        if abs(x - fcx) <= 44 + pad * 0.5 and abs(y - flo_y) <= 26:
+            self._stop_demo()
+            self._animate_fan_to(C.FAN_DEFAULT, duration=C.FAN_SWEEP_DURATION)
+            return True
+
+        # Temperature chevrons -> smooth ±0.5°C glide
+        if abs(x - tcx) <= 44 + pad * 0.5 and abs(y - L["temp_hi_y"]) <= 26:
+            self._stop_demo()
+            self._animate_temp_to(self.temp_pos + C.TEMP_BUTTON_STEP, duration=0.28)
+            return True
+        if abs(x - tcx) <= 44 + pad * 0.5 and abs(y - L["temp_lo_y"]) <= 26:
+            self._stop_demo()
+            self._animate_temp_to(self.temp_pos - C.TEMP_BUTTON_STEP, duration=0.28)
+            return True
+
+        # Sliders (generous finger hit-boxes for 5-inch capacitive DSI TFT)
+        if L["fan_bar_top"] - 10 <= y <= L["fan_bar_bot"] + 10 and abs(x - fcx) <= 58:
+            self._stop_demo()
+            Animation.cancel_all(self, "fan_pos", "pm25_pos")
+            touch.grab(self)
+            touch.ud["slider"] = "fan"
+            self._slide("fan", y, L)
+            return True
+
+        if L["temp_bar_top"] - 10 <= y <= L["temp_bar_bot"] + 10 and abs(x - tcx) <= 58:
+            self._stop_demo()
+            Animation.cancel_all(self, "temp_pos")
+            touch.grab(self)
+            touch.ud["slider"] = "temp"
+            self._slide("temp", y, L)
+            return True
+
+        # PM 2.5 tap -> smooth sweep between 20 and 100
+        if abs(x - L["pm_cx"]) <= 75 and L["pm_y"] - 26 <= y <= L["pm_val_y"] + 28:
+            self._stop_demo()
+            target_fan = C.FAN_DEFAULT if self.pm25_pos >= 80 else C.FAN_MAX
+            self._animate_fan_to(target_fan, duration=C.FAN_SWEEP_DURATION)
+            return True
+
+        # Bottom control bar
+        if y >= L["bar_y"] - 6 and 0 <= x <= L["w"]:
+            if x < d1:
+                self.press_button("clean")
+            elif x < d2:
+                self.press_button("power")
+            else:
+                self.press_button("auto")
+            return True
+
+        # Side seat ventilation panels
+        if L["seat_box_h_min"] <= y <= L["seat_box_h_max"] and (x <= L["seat_w"] + 12 or x >= L["w"] - L["seat_w"] - 12):
+            side = 0 if x < L["w"] / 2.0 else 1
+            self.seats[side] = (self.seats[side] + 1) % 4
+            self.ctl.set_seat_level(side, self.seats[side])
+            self.redraw()
+            return True
+
+        return False
 
     def on_touch_move(self, touch):
         if touch.grab_current is not self:
             return False
-        self._slide(touch.ud["slider"], self._ref(touch)[1])
+        L = self._layout()
+        self._slide(touch.ud["slider"], self._ref(touch, L)[1], L)
         return True
 
     def on_touch_up(self, touch):
         if touch.grab_current is not self:
             return False
+        name = touch.ud["slider"]
         touch.ungrab(self)
+        if name == "fan":
+            self._animate_fan_to(int(round(self.fan_pos)), duration=0.14)
         return True
