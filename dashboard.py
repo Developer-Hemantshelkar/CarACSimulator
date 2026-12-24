@@ -221,13 +221,15 @@ class Dashboard(Widget):
 
     def _horizontal_alpha_line(self, x0, x1, y, h, max_alpha=0.85, thickness=1.2, steps=28):
         step_w = (x1 - x0) / steps
+        th = max(thickness, 1.0)
+        ry = self._to_y(y, h) - th * 0.5
         for i in range(steps):
             mid = (i + 0.5) / steps
             edge = min(mid / 0.18, (1.0 - mid) / 0.18, 1.0)
             alpha = max_alpha * edge
             if alpha > 0.01:
                 Color(1, 1, 1, alpha)
-                Line(points=[x0 + i * step_w, self._to_y(y, h), x0 + (i + 1) * step_w, self._to_y(y, h)], width=thickness)
+                Rectangle(pos=(x0 + i * step_w, ry), size=(step_w + 0.5, th))
 
     def _sync_controller(self):
         self.ctl.set_fan_speed(int(round(self.fan_pos)))
@@ -339,14 +341,45 @@ class Dashboard(Widget):
             self.y + (self.height - h * s) / 2.0,
         )
 
-    def _line(self, p, h, color="FFFFFF", a=1.0, w=1.2):
-        if a <= 0.005:
+    def _line(self, p, h, color="FFFFFF", a=1.0, w=1.6):
+        """Render a solid, flicker-free polyline via triangle_strip Mesh (immune to GL_LINE
+        aliasing and zero-length segment dropout on Raspberry Pi OpenGL ES GPUs).
+        """
+        if a <= 0.005 or len(p) < 2:
             return
+        # Deduplicate consecutive identical points so normals never become NaN
+        clean = [(float(p[0][0]), float(p[0][1]))]
+        for pt in p[1:]:
+            px, py = float(pt[0]), float(pt[1])
+            if abs(px - clean[-1][0]) > 1e-3 or abs(py - clean[-1][1]) > 1e-3:
+                clean.append((px, py))
+        if len(clean) < 2:
+            return
+
+        half = max(w, 1.4) * 0.5
+        n = len(clean)
+        verts = []
+        for i, (px, py) in enumerate(clean):
+            if i == 0:
+                dx, dy = clean[1][0] - px, clean[1][1] - py
+            elif i == n - 1:
+                dx, dy = px - clean[i - 1][0], py - clean[i - 1][1]
+            else:
+                dx1, dy1 = px - clean[i - 1][0], py - clean[i - 1][1]
+                dx2, dy2 = clean[i + 1][0] - px, clean[i + 1][1] - py
+                l1 = (dx1 * dx1 + dy1 * dy1) ** 0.5 or 1.0
+                l2 = (dx2 * dx2 + dy2 * dy2) ** 0.5 or 1.0
+                dx = dx1 / l1 + dx2 / l2
+                dy = dy1 / l1 + dy2 / l2
+            length = (dx * dx + dy * dy) ** 0.5
+            if length < 1e-5:
+                dx, dy, length = 1.0, 0.0, 1.0
+            nx, ny = -dy / length, dx / length
+            verts.extend([px + nx * half, self._to_y(py + ny * half, h), 0.0, 0.0])
+            verts.extend([px - nx * half, self._to_y(py - ny * half, h), 0.0, 0.0])
+
         Color(*rgb(color, a))
-        out = []
-        for x, y in p:
-            out.extend([x, self._to_y(y, h)])
-        Line(points=out, width=w)
+        Mesh(vertices=verts, indices=list(range(2 * n)), mode="triangle_strip")
 
     def _box(self, x, y, bw, bh, h, color, r=0, a=1.0):
         if a <= 0.005:
@@ -494,11 +527,10 @@ class Dashboard(Widget):
 
             if is_land:
                 panel = (
-                    [(-4, 178), (94, 178)]
+                    [(0, 178)]
                     + curve((94, 178), (108, 178), (112, 194))
-                    + [(138, 316)]
                     + curve((138, 316), (141, 330), (126, 332))
-                    + [(-4, 332)]
+                    + [(0, 332)]
                 )
                 cy_off = -146.0
                 x_shift = 28.0
@@ -507,11 +539,10 @@ class Dashboard(Widget):
                 sq_ys = (288, 250, 212)
             else:
                 panel = (
-                    [(-4, 338), (62, 338)]
+                    [(0, 338)]
                     + curve((62, 338), (73, 338), (76, 350))
-                    + [(98, 452)]
                     + curve((98, 452), (100, 463), (88, 464))
-                    + [(-4, 464)]
+                    + [(0, 464)]
                 )
                 cy_off = 0.0
                 x_shift = 0.0
@@ -519,7 +550,7 @@ class Dashboard(Widget):
                 sq_size = 13
                 sq_ys = (423, 393, 363)
 
-            self._line([(mx(x), y) for x, y in panel], h, "FFFFFF", a=0.72 * frame_a, w=1.2)
+            self._line([(mx(x), y) for x, y in panel], h, "FFFFFF", a=0.78 * frame_a, w=1.6)
             self._seat_icon(w, h, cy_offset=cy_off, x_shift=x_shift, mirror=mirror, a=labels_a)
 
             for idx, sq_y in enumerate(sq_ys):
