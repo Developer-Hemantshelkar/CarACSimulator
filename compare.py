@@ -1,11 +1,23 @@
-import glob, sys
+"""Compare an app screenshot (shot*.png) against a portrait 480x800 reference frame."""
+
+import glob
+import sys
 from PIL import Image, ImageChops, ImageStat
-ref = Image.open(sys.argv[1]).convert("RGB").crop((92, 36, 1019, 592)).resize((800, 480))
-app = Image.open(sorted(glob.glob("shot*.png"))[-1]).convert("RGB")
-print("Screenshot size:", app.size)
-app = app.resize((800, 480))
+
+if len(sys.argv) < 2:
+    raise SystemExit("Usage: python compare.py <reference_image.png>")
+
+ref = Image.open(sys.argv[1]).convert("RGB").resize((480, 800))
+app = Image.open(sorted(glob.glob("shot*.png"))[-1]).convert("RGB").resize((480, 800))
+
 diff = ImageChops.difference(ref, app)
-print("Mean channel difference (0-255):", round(sum(ImageStat.Stat(diff).mean)/3, 2))
-Image.blend(ref, app, .5).save("overlay.png")
+mean_diff = sum(ImageStat.Stat(diff).mean) / 3.0
+print("Screenshot size:", app.size)
+print("Mean channel difference (0-255):", round(mean_diff, 2))
+
+Image.blend(ref, app, 0.5).save("overlay.png")
 diff.save("difference.png")
-w = Image.new("RGB", (800, 960)); w.paste(ref, (0, 0)); w.paste(app, (0, 480)); w.save("side_by_side.png")
+side = Image.new("RGB", (960, 800))
+side.paste(ref, (0, 0))
+side.paste(app, (480, 0))
+side.save("side_by_side.png")
