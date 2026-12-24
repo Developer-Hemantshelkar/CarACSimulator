@@ -3,6 +3,7 @@
 """
 
 import os
+import time
 from kivy.animation import Animation
 from kivy.clock import Clock
 from kivy.core.text import Label as CoreLabel
@@ -91,6 +92,13 @@ class Dashboard(Widget):
         self._demo_elapsed = 0.0
         self._cur_ref_w = C.REF_W
         self._cur_ref_h = C.REF_H
+
+        # Touch safety state for 5-inch Raspberry Pi DSI capacitive screens
+        self._active_touch_uid = None
+        self._active_slider = None
+        self._last_tap_ts = {}
+        self._tap_cooldown = 0.32       # prevents accidental double-fire / bounce
+        self._power_cooldown = 0.45     # extra guard on ON/OFF toggle
 
         # Precomputed gradient textures (zero per-frame allocation on Raspberry Pi GPU)
         self.fan_tex = vertical_gradient([
@@ -322,7 +330,9 @@ class Dashboard(Widget):
 
     def _transform(self, L):
         w, h = L["w"], L["h"]
-        s = min(self.width / w, self.height / h)
+        if self.width <= 0 or self.height <= 0:
+            return 1.0, 0.0, 0.0
+        s = max(min(self.width / w, self.height / h), 1e-6)
         return (
             s,
             self.x + (self.width - w * s) / 2.0,
@@ -606,28 +616,46 @@ class Dashboard(Widget):
 
             PopMatrix()
 
+    def _can_tap(self, key, cooldown=None):
+        now = time.monotonic()
+        wait = self._tap_cooldown if cooldown is None else cooldown
+        last = self._last_tap_ts.get(key, 0.0)
+        if now - last < wait:
+            return False
+        self._last_tap_ts[key] = now
+        return True
+
+    def _release_slider(self):
+        self._active_touch_uid = None
+        self._active_slider = None
+
     def press_button(self, name):
         self._stop_demo()
         if name == "power":
+            if not self._can_tap("power", self._power_cooldown):
+                return
+            self._release_slider()
+            Animation.cancel_all(self, "boot", "fan_pos", "temp_pos", "pm25_pos")
             self.power = not self.power
             self.ctl.set_power(self.power)
-            Animation.cancel_all(self, "boot")
             if self.power:
                 Animation(boot=1.0, duration=C.BOOT_FADE_DURATION, t="in_out_cubic").start(self)
             else:
                 Animation(boot=0.0, duration=C.POWER_FADE_DURATION, t="out_quad").start(self)
             self.redraw()
         elif name == "clean":
+            if not self._can_tap("clean"):
+                return
+            # Toggle AUTO CLEAN state & LED indicator only (no fan/PM2.5 change)
             self.clean = not self.clean
             self.ctl.set_auto_clean(self.clean)
-            if self.clean and self.pm25_pos >= 40 and self.fan_pos < 4:
-                self._animate_fan_to(4)
             self.redraw()
         elif name == "auto":
+            if not self._can_tap("auto"):
+                return
+            # Toggle AUTO AC state & LED indicator only (no temperature change)
             self.auto = not self.auto
             self.ctl.set_auto_ac(self.auto)
-            if self.auto:
-                self._animate_temp_to(22.5)
             self.redraw()
 
     def _ref(self, touch, L):
@@ -646,6 +674,12 @@ class Dashboard(Widget):
             self.temp_pos = round(pos, 1)
 
     def on_touch_down(self, touch):
+        # Ignore scroll events and non-primary mouse buttons
+        if getattr(touch, "is_mouse_scrolling", False):
+            return False
+        if "button" in touch.profile and touch.button not in ("left", None):
+            return False
+
         L = self._layout()
         x, y = self._ref(touch, L)
         pad = C.TOUCH_PAD
@@ -653,62 +687,12 @@ class Dashboard(Widget):
 
         # Standby: only center ON button responds
         if not self.power:
-            if y >= L["bar_y"] - 8 and d1 <= x <= d2:
+            if y >= L["bar_y"] - 14 and d1 <= x <= d2:
                 self.press_button("power")
             return True
 
-        fcx, tcx = L["fan_cx"], L["temp_cx"]
-        _, fhi_y, _ = L["fan_hi_icon"]
-        _, flo_y, _ = L["fan_lo_icon"]
-
-        # Upper (big) fan icon -> smooth glide to highest (7) & PM2.5 -> 100
-        if abs(x - fcx) <= 44 + pad * 0.5 and abs(y - fhi_y) <= 28:
-            self._stop_demo()
-            self._animate_fan_to(C.FAN_MAX, duration=C.FAN_SWEEP_DURATION)
-            return True
-
-        # Lower (small) fan icon -> smooth return to default (0) & PM2.5 -> 20
-        if abs(x - fcx) <= 44 + pad * 0.5 and abs(y - flo_y) <= 26:
-            self._stop_demo()
-            self._animate_fan_to(C.FAN_DEFAULT, duration=C.FAN_SWEEP_DURATION)
-            return True
-
-        # Temperature chevrons -> smooth ±0.5°C glide
-        if abs(x - tcx) <= 44 + pad * 0.5 and abs(y - L["temp_hi_y"]) <= 26:
-            self._stop_demo()
-            self._animate_temp_to(self.temp_pos + C.TEMP_BUTTON_STEP, duration=0.28)
-            return True
-        if abs(x - tcx) <= 44 + pad * 0.5 and abs(y - L["temp_lo_y"]) <= 26:
-            self._stop_demo()
-            self._animate_temp_to(self.temp_pos - C.TEMP_BUTTON_STEP, duration=0.28)
-            return True
-
-        # Sliders (generous finger hit-boxes for 5-inch capacitive DSI TFT)
-        if L["fan_bar_top"] - 10 <= y <= L["fan_bar_bot"] + 10 and abs(x - fcx) <= 58:
-            self._stop_demo()
-            Animation.cancel_all(self, "fan_pos", "pm25_pos")
-            touch.grab(self)
-            touch.ud["slider"] = "fan"
-            self._slide("fan", y, L)
-            return True
-
-        if L["temp_bar_top"] - 10 <= y <= L["temp_bar_bot"] + 10 and abs(x - tcx) <= 58:
-            self._stop_demo()
-            Animation.cancel_all(self, "temp_pos")
-            touch.grab(self)
-            touch.ud["slider"] = "temp"
-            self._slide("temp", y, L)
-            return True
-
-        # PM 2.5 tap -> smooth sweep between 20 and 100
-        if abs(x - L["pm_cx"]) <= 75 and L["pm_y"] - 26 <= y <= L["pm_val_y"] + 28:
-            self._stop_demo()
-            target_fan = C.FAN_DEFAULT if self.pm25_pos >= 80 else C.FAN_MAX
-            self._animate_fan_to(target_fan, duration=C.FAN_SWEEP_DURATION)
-            return True
-
-        # Bottom control bar
-        if y >= L["bar_y"] - 6 and 0 <= x <= L["w"]:
+        # Bottom control bar checked first so OFF/AUTO toggles are always crisp & reliable
+        if y >= L["bar_y"] - 14 and 0 <= x <= L["w"]:
             if x < d1:
                 self.press_button("clean")
             elif x < d2:
@@ -717,18 +701,82 @@ class Dashboard(Widget):
                 self.press_button("auto")
             return True
 
+        # Ignore extra fingers while another touch owns a slider drag
+        if self._active_touch_uid is not None and self._active_touch_uid != touch.uid:
+            return True
+
+        fcx, tcx = L["fan_cx"], L["temp_cx"]
+        _, fhi_y, _ = L["fan_hi_icon"]
+        _, flo_y, _ = L["fan_lo_icon"]
+
+        # Upper (big) fan icon -> smooth glide to highest (7) & PM2.5 -> 100
+        if abs(x - fcx) <= 44 + pad * 0.5 and abs(y - fhi_y) <= 28:
+            if self._can_tap("fan_hi", 0.25):
+                self._stop_demo()
+                self._animate_fan_to(C.FAN_MAX, duration=C.FAN_SWEEP_DURATION)
+            return True
+
+        # Lower (small) fan icon -> smooth return to default (0) & PM2.5 -> 20
+        if abs(x - fcx) <= 44 + pad * 0.5 and abs(y - flo_y) <= 26:
+            if self._can_tap("fan_lo", 0.25):
+                self._stop_demo()
+                self._animate_fan_to(C.FAN_DEFAULT, duration=C.FAN_SWEEP_DURATION)
+            return True
+
+        # Temperature chevrons -> smooth ±0.5°C glide
+        if abs(x - tcx) <= 44 + pad * 0.5 and abs(y - L["temp_hi_y"]) <= 26:
+            if self._can_tap("temp_hi", 0.16):
+                self._stop_demo()
+                self._animate_temp_to(self.temp_pos + C.TEMP_BUTTON_STEP, duration=0.28)
+            return True
+        if abs(x - tcx) <= 44 + pad * 0.5 and abs(y - L["temp_lo_y"]) <= 26:
+            if self._can_tap("temp_lo", 0.16):
+                self._stop_demo()
+                self._animate_temp_to(self.temp_pos - C.TEMP_BUTTON_STEP, duration=0.28)
+            return True
+
+        # Sliders (single-touch locked drag for glitch-free DSI capacitive sliding)
+        if L["fan_bar_top"] - 10 <= y <= L["fan_bar_bot"] + 10 and abs(x - fcx) <= 58:
+            self._stop_demo()
+            Animation.cancel_all(self, "fan_pos", "pm25_pos")
+            self._active_touch_uid = touch.uid
+            self._active_slider = "fan"
+            touch.grab(self)
+            touch.ud["slider"] = "fan"
+            self._slide("fan", y, L)
+            return True
+
+        if L["temp_bar_top"] - 10 <= y <= L["temp_bar_bot"] + 10 and abs(x - tcx) <= 58:
+            self._stop_demo()
+            Animation.cancel_all(self, "temp_pos")
+            self._active_touch_uid = touch.uid
+            self._active_slider = "temp"
+            touch.grab(self)
+            touch.ud["slider"] = "temp"
+            self._slide("temp", y, L)
+            return True
+
+        # PM 2.5 tap -> smooth sweep between 20 and 100
+        if abs(x - L["pm_cx"]) <= 75 and L["pm_y"] - 26 <= y <= L["pm_val_y"] + 28:
+            if self._can_tap("pm25", 0.35):
+                self._stop_demo()
+                target_fan = C.FAN_DEFAULT if self.pm25_pos >= 80 else C.FAN_MAX
+                self._animate_fan_to(target_fan, duration=C.FAN_SWEEP_DURATION)
+            return True
+
         # Side seat ventilation panels
         if L["seat_box_h_min"] <= y <= L["seat_box_h_max"] and (x <= L["seat_w"] + 12 or x >= L["w"] - L["seat_w"] - 12):
             side = 0 if x < L["w"] / 2.0 else 1
-            self.seats[side] = (self.seats[side] + 1) % 4
-            self.ctl.set_seat_level(side, self.seats[side])
-            self.redraw()
+            if self._can_tap(f"seat_{side}", 0.25):
+                self.seats[side] = (self.seats[side] + 1) % 4
+                self.ctl.set_seat_level(side, self.seats[side])
+                self.redraw()
             return True
 
         return False
 
     def on_touch_move(self, touch):
-        if touch.grab_current is not self:
+        if touch.grab_current is not self or touch.uid != self._active_touch_uid:
             return False
         L = self._layout()
         self._slide(touch.ud["slider"], self._ref(touch, L)[1], L)
@@ -737,8 +785,10 @@ class Dashboard(Widget):
     def on_touch_up(self, touch):
         if touch.grab_current is not self:
             return False
-        name = touch.ud["slider"]
+        name = touch.ud.get("slider")
         touch.ungrab(self)
-        if name == "fan":
-            self._animate_fan_to(int(round(self.fan_pos)), duration=0.14)
+        if touch.uid == self._active_touch_uid:
+            self._release_slider()
+            if name == "fan" and self.power:
+                self._animate_fan_to(int(round(self.fan_pos)), duration=0.14)
         return True
