@@ -271,10 +271,13 @@ class Dashboard(Widget):
         Animation(fan_pos=target_fan, duration=dur, t="out_cubic").start(self)
         Animation(pm25_pos=target_pm, duration=dur, t="out_cubic").start(self)
 
-    def _animate_temp_to(self, target_temp, duration=C.TEMP_SWEEP_DURATION):
+    def _animate_temp_to(self, target_temp, duration=None):
+        """Smoothly glide the AC temperature slider across [19.0..28.0°C]."""
         target_temp = round(clamp(float(target_temp), C.TEMP_MIN, C.TEMP_MAX), 1)
+        dist = abs(target_temp - self.temp_pos) / max(C.TEMP_MAX - C.TEMP_MIN, 0.1)
+        dur = duration if duration is not None else max(0.20, C.TEMP_SWEEP_DURATION * dist)
         Animation.cancel_all(self, "temp_pos")
-        Animation(temp_pos=target_temp, duration=duration, t="out_cubic").start(self)
+        Animation(temp_pos=target_temp, duration=dur, t="out_cubic").start(self)
 
     def start_demo_sequence(self):
         """Optional scripted walkthrough mirroring the reference video timeline."""
@@ -704,6 +707,44 @@ class Dashboard(Widget):
             pos = float_from_y(y, L["temp_top"], L["temp_bot"], C.TEMP_MIN, C.TEMP_MAX)
             self.temp_pos = round(pos, 1)
 
+    def _bottom_button_at(self, x, y, L):
+        """Return 'clean', 'power', 'auto', or None — strictly inside the visible button bounds."""
+        if L["landscape"]:
+            boxes = {
+                "clean": (74.0, 426.0, 192.0, 470.0),
+                "power": (362.0, 438.0, 438.0, 474.0),
+                "auto": (618.0, 426.0, 716.0, 470.0),
+            }
+        else:
+            boxes = {
+                "clean": (28.0, 744.0, 132.0, 786.0),
+                "power": (208.0, 754.0, 272.0, 788.0),
+                "auto": (357.0, 744.0, 443.0, 786.0),
+            }
+        for name, (x0, y0, x1, y1) in boxes.items():
+            if x0 <= x <= x1 and y0 <= y <= y1:
+                return name
+        return None
+
+    def _seat_panel_side(self, x, y, L):
+        """Return 0 (left), 1 (right), or None — matching the sloped visible seat panel border."""
+        w = L["w"]
+        if L["landscape"]:
+            if not (178.0 <= y <= 332.0):
+                return None
+            # Sloped outer edge: x=112 at y=194 -> x=138 at y=316
+            edge_x = 112.0 + clamp((y - 194.0) / (316.0 - 194.0), 0.0, 1.0) * (138.0 - 112.0)
+        else:
+            if not (338.0 <= y <= 464.0):
+                return None
+            # Sloped outer edge: x=76 at y=350 -> x=98 at y=452
+            edge_x = 76.0 + clamp((y - 350.0) / (452.0 - 350.0), 0.0, 1.0) * (98.0 - 76.0)
+        if 0.0 <= x <= edge_x:
+            return 0
+        if w - edge_x <= x <= w:
+            return 1
+        return None
+
     def on_touch_down(self, touch):
         # Ignore scroll events and non-primary mouse buttons
         if getattr(touch, "is_mouse_scrolling", False):
@@ -713,23 +754,17 @@ class Dashboard(Widget):
 
         L = self._layout()
         x, y = self._ref(touch, L)
-        pad = C.TOUCH_PAD
-        d1, d2 = L["btn_div1"], L["btn_div2"]
 
-        # Standby: only center ON button responds
+        # Standby: only tapping directly on the visible center ON button responds
+        btn = self._bottom_button_at(x, y, L)
         if not self.power:
-            if y >= L["bar_y"] - 14 and d1 <= x <= d2:
+            if btn == "power":
                 self.press_button("power")
             return True
 
-        # Bottom control bar checked first so OFF/AUTO toggles are always crisp & reliable
-        if y >= L["bar_y"] - 14 and 0 <= x <= L["w"]:
-            if x < d1:
-                self.press_button("clean")
-            elif x < d2:
-                self.press_button("power")
-            else:
-                self.press_button("auto")
+        # Strict bottom control buttons (clicking outside the button itself does nothing)
+        if btn is not None:
+            self.press_button(btn)
             return True
 
         # Ignore extra fingers while another touch owns a slider drag
@@ -737,37 +772,41 @@ class Dashboard(Widget):
             return True
 
         fcx, tcx = L["fan_cx"], L["temp_cx"]
-        _, fhi_y, _ = L["fan_hi_icon"]
-        _, flo_y, _ = L["fan_lo_icon"]
+        _, fhi_y, fhi_r = L["fan_hi_icon"]
+        _, flo_y, flo_r = L["fan_lo_icon"]
+        fhw, _, _ = L["fan_handle"]
+        thw_b, _, _ = L["temp_handle"]
 
         # Upper (big) fan icon -> smooth glide to highest (7) & PM2.5 -> 100
-        if abs(x - fcx) <= 44 + pad * 0.5 and abs(y - fhi_y) <= 28:
+        if abs(x - fcx) <= fhi_r + 8 and abs(y - fhi_y) <= fhi_r + 8:
             if self._can_tap("fan_hi", 0.25):
                 self._stop_demo()
                 self._animate_fan_to(C.FAN_MAX, duration=C.FAN_SWEEP_DURATION)
             return True
 
         # Lower (small) fan icon -> smooth return to default (0) & PM2.5 -> 20
-        if abs(x - fcx) <= 44 + pad * 0.5 and abs(y - flo_y) <= 26:
+        if abs(x - fcx) <= flo_r + 10 and abs(y - flo_y) <= flo_r + 10:
             if self._can_tap("fan_lo", 0.25):
                 self._stop_demo()
                 self._animate_fan_to(C.FAN_DEFAULT, duration=C.FAN_SWEEP_DURATION)
             return True
 
-        # Temperature chevrons -> smooth ±0.5°C glide
-        if abs(x - tcx) <= 44 + pad * 0.5 and abs(y - L["temp_hi_y"]) <= 26:
-            if self._can_tap("temp_hi", 0.16):
+        # Temperature UP chevron (^) -> smooth glide all the way up to max (28.0°C)
+        if abs(x - tcx) <= 28 and abs(y - L["temp_hi_y"]) <= 16:
+            if self._can_tap("temp_hi", 0.25):
                 self._stop_demo()
-                self._animate_temp_to(self.temp_pos + C.TEMP_BUTTON_STEP, duration=0.28)
-            return True
-        if abs(x - tcx) <= 44 + pad * 0.5 and abs(y - L["temp_lo_y"]) <= 26:
-            if self._can_tap("temp_lo", 0.16):
-                self._stop_demo()
-                self._animate_temp_to(self.temp_pos - C.TEMP_BUTTON_STEP, duration=0.28)
+                self._animate_temp_to(C.TEMP_MAX)
             return True
 
-        # Sliders (single-touch locked drag for glitch-free DSI capacitive sliding)
-        if L["fan_bar_top"] - 10 <= y <= L["fan_bar_bot"] + 10 and abs(x - fcx) <= 58:
+        # Temperature DOWN chevron (v) -> smooth glide all the way down to min (19.0°C)
+        if abs(x - tcx) <= 28 and abs(y - L["temp_lo_y"]) <= 16:
+            if self._can_tap("temp_lo", 0.25):
+                self._stop_demo()
+                self._animate_temp_to(C.TEMP_MIN)
+            return True
+
+        # Sliders (tight to visible handle width & vertical bar range)
+        if L["fan_bar_top"] <= y <= L["fan_bar_bot"] and abs(x - fcx) <= fhw * 0.5 + 2:
             self._stop_demo()
             Animation.cancel_all(self, "fan_pos", "pm25_pos")
             self._active_touch_uid = touch.uid
@@ -777,7 +816,7 @@ class Dashboard(Widget):
             self._slide("fan", y, L)
             return True
 
-        if L["temp_bar_top"] - 10 <= y <= L["temp_bar_bot"] + 10 and abs(x - tcx) <= 58:
+        if L["temp_bar_top"] <= y <= L["temp_bar_bot"] and abs(x - tcx) <= thw_b * 0.5 + 2:
             self._stop_demo()
             Animation.cancel_all(self, "temp_pos")
             self._active_touch_uid = touch.uid
@@ -787,17 +826,17 @@ class Dashboard(Widget):
             self._slide("temp", y, L)
             return True
 
-        # PM 2.5 tap -> smooth sweep between 20 and 100
-        if abs(x - L["pm_cx"]) <= 75 and L["pm_y"] - 26 <= y <= L["pm_val_y"] + 28:
+        # PM 2.5 readout (strictly on the text/number area)
+        if abs(x - L["pm_cx"]) <= 46 and L["pm_y"] - 18 <= y <= L["pm_val_y"] + 18:
             if self._can_tap("pm25", 0.35):
                 self._stop_demo()
                 target_fan = C.FAN_DEFAULT if self.pm25_pos >= 80 else C.FAN_MAX
                 self._animate_fan_to(target_fan, duration=C.FAN_SWEEP_DURATION)
             return True
 
-        # Side seat ventilation panels
-        if L["seat_box_h_min"] <= y <= L["seat_box_h_max"] and (x <= L["seat_w"] + 12 or x >= L["w"] - L["seat_w"] - 12):
-            side = 0 if x < L["w"] / 2.0 else 1
+        # Side seat ventilation panels (strictly inside the sloped visible outline)
+        side = self._seat_panel_side(x, y, L)
+        if side is not None:
             if self._can_tap(f"seat_{side}", 0.25):
                 self.seats[side] = (self.seats[side] + 1) % 4
                 self.ctl.set_seat_level(side, self.seats[side])
