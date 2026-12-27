@@ -51,7 +51,7 @@ PM25_GOOD_MAX = 99       # green when 20..99, red when 100
 BOOT_FADE_DURATION = 2.8
 POWER_FADE_DURATION = 1.0
 FAN_SWEEP_DURATION = 0.95
-TEMP_SWEEP_DURATION = 0.45
+TEMP_SWEEP_DURATION = 0.90
 
 # Raspberry Pi 5-inch DSI target frame rate & capacitive touch padding
 TARGET_FPS = 60
