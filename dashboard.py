@@ -2,6 +2,7 @@
 5-inch Raspberry Pi DSI TFT capacitive touch displays.
 """
 
+import math
 import os
 import time
 from kivy.animation import Animation
@@ -26,12 +27,14 @@ from kivy.uix.widget import Widget
 
 import config as C
 from logic import (
+    bar_growth_factor,
     boot_layer_alphas,
     clamp,
     float_from_y,
     format_temp,
     pm25_color_hex,
     pm25_from_fan,
+    temp_glow_hex,
     y_from_value,
 )
 
@@ -92,6 +95,7 @@ class Dashboard(Widget):
         self._demo_elapsed = 0.0
         self._cur_ref_w = C.REF_W
         self._cur_ref_h = C.REF_H
+        self._suppress_redraw = False
 
         # Touch safety state for 5-inch Raspberry Pi DSI capacitive screens
         self._active_touch_uid = None
@@ -100,19 +104,34 @@ class Dashboard(Widget):
         self._tap_cooldown = 0.32       # prevents accidental double-fire / bounce
         self._power_cooldown = 0.45     # extra guard on ON/OFF toggle
 
-        # Precomputed gradient textures (zero per-frame allocation on Raspberry Pi GPU)
+        # Light-friction inertial / momentum slider physics state
+        self._physics_event = None
+        self._fan_target = None
+        self._temp_target = None
+        self._fan_vel = 0.0
+        self._temp_vel = 0.0
+        self._fan_glide = None          # {"start", "target", "elapsed", "dur"}
+        self._temp_glide = None
+        self._drag_start_y = 0.0
+        self._drag_moved = False
+        self._last_sample = None        # (timestamp, value)
+        self._last_move_ts = 0.0
+
+        # Precomputed luxury OLED gradient textures (zero per-frame allocation on Pi GPU)
         self.fan_tex = vertical_gradient([
-            (0.00, "D7DAFE"),
-            (0.32, "AEB0CB"),
-            (0.66, "5C5E6B"),
-            (1.00, "14151A"),
+            (0.00, "E8EEFF"),
+            (0.26, "B8C7FF"),
+            (0.56, "6B789A"),
+            (0.85, "252A38"),
+            (1.00, "0B0D14"),
         ])
         self.temp_tex = vertical_gradient([
-            (0.00, "9A000D"),
-            (0.24, "8C001D"),
-            (0.48, "5A0052"),
-            (0.76, "230F93"),
-            (1.00, "0417B7"),
+            (0.00, "E00A1B"),
+            (0.20, "C4082E"),
+            (0.42, "8A1268"),
+            (0.62, "4A149E"),
+            (0.82, "1630D8"),
+            (1.00, "054BFF"),
         ])
 
         self._sync_controller()
@@ -128,7 +147,7 @@ class Dashboard(Widget):
         if skip_boot_anim:
             self.boot = 1.0
         else:
-            # Staged automotive ignition fade-in matching reference video (00:00 -> 00:04)
+            # Staged automotive ignition fade-in with growing slider bars
             self.replay_startup()
 
     def _is_landscape(self):
@@ -219,16 +238,17 @@ class Dashboard(Widget):
     def _to_y(self, y, h):
         return h - y
 
-    def _horizontal_alpha_line(self, x0, x1, y, h, max_alpha=0.85, thickness=1.2, steps=28):
+    def _horizontal_alpha_line(self, x0, x1, y, h, color="FFFFFF", max_alpha=0.85, thickness=1.2, steps=28):
         step_w = (x1 - x0) / steps
         th = max(thickness, 1.0)
         ry = self._to_y(y, h) - th * 0.5
+        cr, cg, cb, _ = rgb(color)
         for i in range(steps):
             mid = (i + 0.5) / steps
             edge = min(mid / 0.18, (1.0 - mid) / 0.18, 1.0)
             alpha = max_alpha * edge
             if alpha > 0.01:
-                Color(1, 1, 1, alpha)
+                Color(cr, cg, cb, alpha)
                 Rectangle(pos=(x0 + i * step_w, ry), size=(step_w + 0.5, th))
 
     def _sync_controller(self):
@@ -243,18 +263,162 @@ class Dashboard(Widget):
 
     def _on_fan_pos(self, *_):
         self.ctl.set_fan_speed(int(round(self.fan_pos)))
-        self.redraw()
+        if not self._suppress_redraw:
+            self.redraw()
 
     def _on_temp_pos(self, *_):
         self.ctl.set_temperature(round(self.temp_pos, 1))
-        self.redraw()
+        if not self._suppress_redraw:
+            self.redraw()
 
     def _on_pm25_pos(self, *_):
         self.ctl.set_pm25(clamp(self.pm25_pos, C.PM25_MIN, C.PM25_MAX))
-        self.redraw()
+        if not self._suppress_redraw:
+            self.redraw()
+
+    # ------------------------------------------------------------------
+    # Light-friction inertial / momentum slider physics
+    # ------------------------------------------------------------------
+    def _ensure_physics(self):
+        if self._physics_event is None:
+            self._physics_event = Clock.schedule_interval(self._tick_physics, 1.0 / C.TARGET_FPS)
+
+    def _stop_physics(self):
+        if self._physics_event is not None:
+            self._physics_event.cancel()
+            self._physics_event = None
+
+    def _cancel_slider_physics(self, name=None):
+        if name in (None, "fan"):
+            self._fan_target = None
+            self._fan_vel = 0.0
+            self._fan_glide = None
+        if name in (None, "temp"):
+            self._temp_target = None
+            self._temp_vel = 0.0
+            self._temp_glide = None
+        if self._fan_target is None and self._temp_target is None and self._fan_glide is None and self._temp_glide is None and abs(self._fan_vel) < C.SLIDER_VEL_MIN and abs(self._temp_vel) < C.SLIDER_VEL_MIN:
+            self._stop_physics()
+
+    def _start_glide(self, name, target, duration=None):
+        if name == "fan":
+            t = clamp(float(target), C.FAN_MIN, C.FAN_MAX)
+            dist = abs(t - self.fan_pos) / max(C.FAN_MAX - C.FAN_MIN, 1.0)
+            dur = duration if duration is not None else clamp(C.SLIDER_TAP_MAX_DUR * dist, C.SLIDER_TAP_MIN_DUR, C.SLIDER_TAP_MAX_DUR)
+            Animation.cancel_all(self, "fan_pos", "pm25_pos")
+            self._fan_vel = 0.0
+            self._fan_target = None
+            self._fan_glide = {"start": float(self.fan_pos), "target": t, "elapsed": 0.0, "dur": max(dur, 0.08)}
+        else:
+            t = round(clamp(float(target), C.TEMP_MIN, C.TEMP_MAX), 1)
+            dist = abs(t - self.temp_pos) / max(C.TEMP_MAX - C.TEMP_MIN, 0.1)
+            dur = duration if duration is not None else clamp(C.SLIDER_TAP_MAX_DUR * dist, C.SLIDER_TAP_MIN_DUR, C.SLIDER_TAP_MAX_DUR)
+            Animation.cancel_all(self, "temp_pos")
+            self._temp_vel = 0.0
+            self._temp_target = None
+            self._temp_glide = {"start": float(self.temp_pos), "target": t, "elapsed": 0.0, "dur": max(dur, 0.08)}
+        self._ensure_physics()
+
+    def _tick_physics(self, dt):
+        dt = clamp(dt, 1.0 / 240.0, 0.05)
+        changed = False
+        friction_decay = math.exp(-C.SLIDER_FRICTION * dt)
+        follow_blend = 1.0 - math.exp(-22.0 * dt)  # silky ~0.31-0.42 EMA chase at 60Hz
+
+        self._suppress_redraw = True
+        try:
+            # --- Fan slider ---
+            if self._fan_glide is not None:
+                g = self._fan_glide
+                g["elapsed"] += dt
+                raw = clamp(g["elapsed"] / g["dur"], 0.0, 1.0)
+                eased = 1.0 - (1.0 - raw) ** 3  # ease-out cubic deceleration
+                nf = g["start"] + (g["target"] - g["start"]) * eased
+                self.fan_pos = nf
+                self.pm25_pos = pm25_from_fan(nf, C.FAN_MIN, C.FAN_MAX, C.PM25_MIN, C.PM25_MAX)
+                changed = True
+                if raw >= 1.0:
+                    self._fan_glide = None
+            elif self._active_slider == "fan" and self._fan_target is not None:
+                diff = self._fan_target - self.fan_pos
+                if abs(diff) > 1e-4:
+                    nf = clamp(self.fan_pos + diff * follow_blend, C.FAN_MIN, C.FAN_MAX)
+                    self.fan_pos = nf
+                    self.pm25_pos = pm25_from_fan(nf, C.FAN_MIN, C.FAN_MAX, C.PM25_MIN, C.PM25_MAX)
+                    changed = True
+            elif abs(self._fan_vel) >= C.SLIDER_VEL_MIN:
+                nf = self.fan_pos + self._fan_vel * dt
+                if nf <= C.FAN_MIN:
+                    nf = float(C.FAN_MIN)
+                    self._fan_vel = 0.0
+                elif nf >= C.FAN_MAX:
+                    nf = float(C.FAN_MAX)
+                    self._fan_vel = 0.0
+                else:
+                    self._fan_vel *= friction_decay
+                self.fan_pos = nf
+                self.pm25_pos = pm25_from_fan(nf, C.FAN_MIN, C.FAN_MAX, C.PM25_MIN, C.PM25_MAX)
+                changed = True
+                if abs(self._fan_vel) < C.SLIDER_VEL_MIN:
+                    self._fan_vel = 0.0
+                    # Gently settle fan onto nearest integer notch once momentum fades
+                    notch = int(round(self.fan_pos))
+                    if abs(self.fan_pos - notch) > 0.01:
+                        self._start_glide("fan", notch, duration=0.16)
+
+            # --- Temperature slider ---
+            if self._temp_glide is not None:
+                g = self._temp_glide
+                g["elapsed"] += dt
+                raw = clamp(g["elapsed"] / g["dur"], 0.0, 1.0)
+                eased = 1.0 - (1.0 - raw) ** 3  # ease-out cubic deceleration
+                self.temp_pos = g["start"] + (g["target"] - g["start"]) * eased
+                changed = True
+                if raw >= 1.0:
+                    self.temp_pos = g["target"]
+                    self._temp_glide = None
+            elif self._active_slider == "temp" and self._temp_target is not None:
+                diff = self._temp_target - self.temp_pos
+                if abs(diff) > 1e-4:
+                    self.temp_pos = clamp(self.temp_pos + diff * follow_blend, C.TEMP_MIN, C.TEMP_MAX)
+                    changed = True
+            elif abs(self._temp_vel) >= C.SLIDER_VEL_MIN:
+                nt = self.temp_pos + self._temp_vel * dt
+                if nt <= C.TEMP_MIN:
+                    nt = float(C.TEMP_MIN)
+                    self._temp_vel = 0.0
+                elif nt >= C.TEMP_MAX:
+                    nt = float(C.TEMP_MAX)
+                    self._temp_vel = 0.0
+                else:
+                    self._temp_vel *= friction_decay
+                self.temp_pos = nt
+                changed = True
+                if abs(self._temp_vel) < C.SLIDER_VEL_MIN:
+                    self._temp_vel = 0.0
+                    self.temp_pos = round(clamp(self.temp_pos, C.TEMP_MIN, C.TEMP_MAX), 1)
+        finally:
+            self._suppress_redraw = False
+
+        if changed:
+            self.redraw()
+
+        fan_busy = (
+            self._fan_glide is not None
+            or (self._active_slider == "fan" and self._fan_target is not None)
+            or abs(self._fan_vel) >= C.SLIDER_VEL_MIN
+        )
+        temp_busy = (
+            self._temp_glide is not None
+            or (self._active_slider == "temp" and self._temp_target is not None)
+            or abs(self._temp_vel) >= C.SLIDER_VEL_MIN
+        )
+        if not fan_busy and not temp_busy:
+            self._stop_physics()
 
     def replay_startup(self):
-        """Replay the staggered multi-layer startup animation matching the ref video."""
+        """Replay the staggered multi-layer startup animation with growing slider bars."""
+        self._cancel_slider_physics()
         self.power = True
         self.ctl.set_power(True)
         Animation.cancel_all(self, "boot")
@@ -264,24 +428,21 @@ class Dashboard(Widget):
     def _animate_fan_to(self, target_fan, duration=None):
         """Smoothly glide the fan slider and linked PM2.5 reading (20..100)."""
         target_fan = clamp(float(target_fan), C.FAN_MIN, C.FAN_MAX)
-        target_pm = pm25_from_fan(target_fan, C.FAN_MIN, C.FAN_MAX, C.PM25_MIN, C.PM25_MAX)
         dist = abs(target_fan - self.fan_pos) / max(C.FAN_MAX - C.FAN_MIN, 1)
-        dur = duration if duration is not None else max(0.18, C.FAN_SWEEP_DURATION * dist)
-        Animation.cancel_all(self, "fan_pos", "pm25_pos")
-        Animation(fan_pos=target_fan, duration=dur, t="out_cubic").start(self)
-        Animation(pm25_pos=target_pm, duration=dur, t="out_cubic").start(self)
+        dur = duration if duration is not None else max(0.20, C.FAN_SWEEP_DURATION * dist)
+        self._start_glide("fan", target_fan, duration=dur)
 
     def _animate_temp_to(self, target_temp, duration=None):
         """Smoothly glide the AC temperature slider across [19.0..28.0°C]."""
         target_temp = round(clamp(float(target_temp), C.TEMP_MIN, C.TEMP_MAX), 1)
         dist = abs(target_temp - self.temp_pos) / max(C.TEMP_MAX - C.TEMP_MIN, 0.1)
-        dur = duration if duration is not None else max(0.20, C.TEMP_SWEEP_DURATION * dist)
-        Animation.cancel_all(self, "temp_pos")
-        Animation(temp_pos=target_temp, duration=dur, t="out_cubic").start(self)
+        dur = duration if duration is not None else max(0.22, C.TEMP_SWEEP_DURATION * dist)
+        self._start_glide("temp", target_temp, duration=dur)
 
     def start_demo_sequence(self):
         """Optional scripted walkthrough mirroring the reference video timeline."""
         self._stop_demo()
+        self._cancel_slider_physics()
         self.power = True
         self.clean = True
         self.auto = True
@@ -302,36 +463,41 @@ class Dashboard(Widget):
     def _tick_demo(self, dt):
         self._demo_elapsed += dt
         t = self._demo_elapsed
-        if t < 0.8:
-            pass
-        elif t < 2.8:
-            f = (t - 0.8) / 2.0
-            self.fan_pos = 7.0 * f
-            self.pm25_pos = pm25_from_fan(self.fan_pos, C.FAN_MIN, C.FAN_MAX, C.PM25_MIN, C.PM25_MAX)
-            if self.fan_pos >= 5.5 and self.seats[0] != 2:
-                self.seats[0] = 2
-                self.ctl.set_seat_level(0, 2)
-        elif t < 4.6:
-            self.fan_pos = 7.0
-            self.pm25_pos = 100.0
-        elif t < 8.0:
-            f = (t - 4.6) / 3.4
-            self.fan_pos = 7.0 - 2.0 * f
-            self.pm25_pos = 100.0 - 30.0 * f
-        elif t < 10.2:
-            f = (t - 8.0) / 2.2
-            self.temp_pos = 22.5 + (28.0 - 22.5) * f
-        elif t < 12.8:
-            f = (t - 10.2) / 2.6
-            self.temp_pos = 28.0 - (28.0 - 19.0) * f
-        elif t < 15.2:
-            f = (t - 12.8) / 2.4
-            self.temp_pos = 19.0 + (22.5 - 19.0) * f
-        else:
-            self.temp_pos = 22.5
-            self.fan_pos = 5.0
-            self.pm25_pos = 70.0
-            self._stop_demo()
+        self._suppress_redraw = True
+        try:
+            if t < 0.8:
+                pass
+            elif t < 2.8:
+                f = (t - 0.8) / 2.0
+                self.fan_pos = 7.0 * f
+                self.pm25_pos = pm25_from_fan(self.fan_pos, C.FAN_MIN, C.FAN_MAX, C.PM25_MIN, C.PM25_MAX)
+                if self.fan_pos >= 5.5 and self.seats[0] != 2:
+                    self.seats[0] = 2
+                    self.ctl.set_seat_level(0, 2)
+            elif t < 4.6:
+                self.fan_pos = 7.0
+                self.pm25_pos = 100.0
+            elif t < 8.0:
+                f = (t - 4.6) / 3.4
+                self.fan_pos = 7.0 - 2.0 * f
+                self.pm25_pos = 100.0 - 30.0 * f
+            elif t < 10.2:
+                f = (t - 8.0) / 2.2
+                self.temp_pos = 22.5 + (28.0 - 22.5) * f
+            elif t < 12.8:
+                f = (t - 10.2) / 2.6
+                self.temp_pos = 28.0 - (28.0 - 19.0) * f
+            elif t < 15.2:
+                f = (t - 12.8) / 2.4
+                self.temp_pos = 19.0 + (22.5 - 19.0) * f
+            else:
+                self.temp_pos = 22.5
+                self.fan_pos = 5.0
+                self.pm25_pos = 70.0
+                self._stop_demo()
+        finally:
+            self._suppress_redraw = False
+        self.redraw()
 
     def _transform(self, L):
         w, h = L["w"], L["h"]
@@ -428,11 +594,11 @@ class Dashboard(Widget):
         PushMatrix()
         Translate(cx, self._to_y(cy, h))
         for _ in range(4):
-            Color(1, 1, 1, a)
+            Color(*rgb("EEF3FF", a))
             Ellipse(pos=(-r * 0.14, r * 0.10), size=(r * 0.62, r * 0.90))
             Ellipse(pos=(-r * 0.42, r * 0.44), size=(r * 0.72, r * 0.52))
             Rotate(angle=90, axis=(0, 0, 1))
-        Color(1, 1, 1, a)
+        Color(*rgb("EEF3FF", a))
         Ellipse(pos=(-r * 0.30, -r * 0.30), size=(r * 0.60, r * 0.60))
         Color(0, 0, 0, 1.0)
         Ellipse(pos=(-r * 0.15, -r * 0.15), size=(r * 0.30, r * 0.30))
@@ -446,7 +612,7 @@ class Dashboard(Widget):
             xx = x + x_shift
             return w - xx if mirror else xx
 
-        Color(1, 1, 1, a)
+        Color(*rgb("F4F7FF", a))
         back_pts = [
             (37.5, 386.0 + cy_offset),
             (41.0, 383.0 + cy_offset),
@@ -470,54 +636,62 @@ class Dashboard(Widget):
                 v.extend([mx(px), self._to_y(py, h), 0, 0])
             Mesh(vertices=v, indices=list(range(len(v) // 4)), mode="triangle_fan")
 
-    def _handle(self, cx, cy, bw, bh, h, label, font_size, a=1.0):
+    def _handle(self, cx, cy, bw, bh, h, label, font_size, a=1.0, glow_hex=None, glow_strength=0.28):
         if a <= 0.005:
             return
         x, y = cx - bw / 2.0, cy - bh / 2.0
-        self._box(x, y, bw, bh, h, "26272E", r=7, a=0.84 * a)
-        Color(1, 1, 1, 0.16 * a)
-        Line(rounded_rectangle=(x - 1, self._to_y(y + bh + 1, h), bw + 2, bh + 2, 8), width=1.6)
-        Color(1, 1, 1, 0.96 * a)
-        Line(rounded_rectangle=(x, self._to_y(y + bh, h), bw, bh, 7), width=1.25)
-        self._text(label, cx, cy, h, font_size, "FFFFFF", a=a)
+        # Soft ambient thermal / ice-blue halo behind handle
+        if glow_hex is not None and glow_strength > 0.005:
+            self._box(x - 10, y - 9, bw + 20, bh + 18, h, glow_hex, r=15, a=glow_strength * 0.34 * a)
+            self._box(x - 5, y - 4, bw + 10, bh + 8, h, glow_hex, r=11, a=glow_strength * 0.56 * a)
+        # Smoked glass interior
+        self._box(x, y, bw, bh, h, "1E222E", r=8, a=0.88 * a)
+        # Inner top specular highlight line for crisp glass depth
+        self._horizontal_alpha_line(x + 8, x + bw - 8, y + 2.2, h, color="E8EEFF", max_alpha=0.28 * a, thickness=1.2, steps=12)
+        # Crisp cool-white border sheen
+        Color(*rgb("DCE4FF", 0.18 * a))
+        Line(rounded_rectangle=(x - 1, self._to_y(y + bh + 1, h), bw + 2, bh + 2, 9), width=1.6)
+        Color(*rgb("DCE4FF", 0.96 * a))
+        Line(rounded_rectangle=(x, self._to_y(y + bh, h), bw, bh, 8), width=1.3)
+        self._text(label, cx, cy, h, font_size, "FFFFFF", a=a, bold=True)
 
     def _draw_glass_frame(self, L, a):
         if a <= 0.005:
             return
         w, h = L["w"], L["h"]
         if L["landscape"]:
-            for i in range(14):
-                ga = 0.14 * (1.0 - i / 14.0) ** 1.4 * a
-                self._horizontal_alpha_line(86, w - 86, 26 + i, h, max_alpha=ga, thickness=1.0, steps=24)
             for i in range(16):
-                ga = 0.24 * (1.0 - i / 16.0) ** 1.4 * a
-                self._horizontal_alpha_line(60, w - 60, 402 - i, h, max_alpha=ga, thickness=1.0, steps=24)
+                ga = 0.16 * (1.0 - i / 16.0) ** 1.45 * a
+                self._horizontal_alpha_line(86, w - 86, 26 + i, h, color="E8EEFF", max_alpha=ga, thickness=1.0, steps=24)
+            for i in range(18):
+                ga = 0.24 * (1.0 - i / 18.0) ** 1.45 * a
+                self._horizontal_alpha_line(60, w - 60, 402 - i, h, color="E8EEFF", max_alpha=ga, thickness=1.0, steps=24)
             top_l = curve((38, 66), (56, 26), (104, 25))
             top_r = curve((w - 104, 25), (w - 56, 26), (w - 38, 66))
-            self._line(top_l + top_r, h, "FFFFFF", a=0.82 * a, w=1.4)
-            self._line([(0, 102), (38, 66)], h, "FFFFFF", a=0.22 * a, w=1.1)
-            self._line([(w - 38, 66), (w, 102)], h, "FFFFFF", a=0.22 * a, w=1.1)
+            self._line(top_l + top_r, h, "E8EEFF", a=0.86 * a, w=1.5)
+            self._line([(0, 102), (38, 66)], h, "E8EEFF", a=0.26 * a, w=1.2)
+            self._line([(w - 38, 66), (w, 102)], h, "E8EEFF", a=0.26 * a, w=1.2)
 
             bot_l = curve((0, 368), (28, 401), (72, 402))
             bot_r = curve((w - 72, 402), (w - 28, 401), (w, 368))
-            self._line(bot_l + bot_r, h, "FFFFFF", a=0.84 * a, w=1.4)
+            self._line(bot_l + bot_r, h, "E8EEFF", a=0.88 * a, w=1.5)
         else:
-            for i in range(18):
-                ga = 0.15 * (1.0 - i / 18.0) ** 1.4 * a
-                self._horizontal_alpha_line(46, 434, 48 + i, h, max_alpha=ga, thickness=1.0, steps=20)
             for i in range(20):
-                ga = 0.25 * (1.0 - i / 20.0) ** 1.4 * a
-                self._horizontal_alpha_line(22, 458, 691 - i, h, max_alpha=ga, thickness=1.0, steps=20)
+                ga = 0.17 * (1.0 - i / 20.0) ** 1.45 * a
+                self._horizontal_alpha_line(46, 434, 48 + i, h, color="E8EEFF", max_alpha=ga, thickness=1.0, steps=20)
+            for i in range(22):
+                ga = 0.26 * (1.0 - i / 22.0) ** 1.45 * a
+                self._horizontal_alpha_line(22, 458, 691 - i, h, color="E8EEFF", max_alpha=ga, thickness=1.0, steps=20)
 
             top_left = curve((22, 92), (38, 48), (74, 47))
             top_right = curve((406, 47), (442, 48), (458, 92))
-            self._line(top_left + top_right, h, "FFFFFF", a=0.82 * a, w=1.4)
-            self._line([(0, 128), (22, 92)], h, "FFFFFF", a=0.22 * a, w=1.1)
-            self._line([(458, 92), (480, 128)], h, "FFFFFF", a=0.22 * a, w=1.1)
+            self._line(top_left + top_right, h, "E8EEFF", a=0.86 * a, w=1.5)
+            self._line([(0, 128), (22, 92)], h, "E8EEFF", a=0.26 * a, w=1.2)
+            self._line([(458, 92), (480, 128)], h, "E8EEFF", a=0.26 * a, w=1.2)
 
             bot_left = curve((0, 660), (20, 691), (48, 692))
             bot_right = curve((432, 692), (460, 691), (480, 660))
-            self._line(bot_left + bot_right, h, "FFFFFF", a=0.84 * a, w=1.4)
+            self._line(bot_left + bot_right, h, "E8EEFF", a=0.88 * a, w=1.5)
 
     def _draw_seat_panels(self, L, frame_a, controls_a, labels_a):
         w, h = L["w"], L["h"]
@@ -553,21 +727,22 @@ class Dashboard(Widget):
                 sq_size = 13
                 sq_ys = (423, 393, 363)
 
-            self._line([(mx(x), y) for x, y in panel], h, "FFFFFF", a=0.78 * frame_a, w=1.6)
+            self._line([(mx(x), y) for x, y in panel], h, "E8EEFF", a=0.82 * frame_a, w=1.6)
             self._seat_icon(w, h, cy_offset=cy_off, x_shift=x_shift, mirror=mirror, a=labels_a)
 
             for idx, sq_y in enumerate(sq_ys):
                 active = idx < self.seats[side]
                 if active:
-                    self._box(sq_x - 2, sq_y - 2, sq_size + 4, sq_size + 4, h, "0A63F5", r=4, a=0.28 * labels_a)
+                    self._box(sq_x - 5, sq_y - 5, sq_size + 10, sq_size + 10, h, "0D7BFF", r=6, a=0.16 * labels_a)
+                    self._box(sq_x - 2.5, sq_y - 2.5, sq_size + 5, sq_size + 5, h, "0D7BFF", r=4.5, a=0.34 * labels_a)
                 self._box(
                     sq_x,
                     sq_y,
                     sq_size,
                     sq_size,
                     h,
-                    "0A63F5" if active else "2C2C2C",
-                    r=2.5 if is_land else 2.0,
+                    "0D7BFF" if active else "242833",
+                    r=2.6 if is_land else 2.2,
                     a=labels_a if active else controls_a,
                 )
 
@@ -578,27 +753,30 @@ class Dashboard(Widget):
         c_left, c_mid, c_right = L["btn_centers"]
         led_y, txt_y = L["btn_led_y"], L["btn_txt_y"]
 
-        self._horizontal_alpha_line(18, w - 18, bar_y, h, max_alpha=0.85 * labels_a, thickness=1.1, steps=28)
+        self._horizontal_alpha_line(18, w - 18, bar_y, h, color="E8EEFF", max_alpha=0.88 * labels_a, thickness=1.2, steps=28)
         for dx in (d1, d2):
-            self._line([(dx, bar_y + 4), (dx, h - 14)], h, "FFFFFF", a=0.72 * labels_a, w=1.1)
+            self._line([(dx, bar_y + 4), (dx, h - 14)], h, "E8EEFF", a=0.72 * labels_a, w=1.1)
 
         led_w = 56 if L["landscape"] else 46
         for cx, active in ((c_left, self.clean), (c_right, self.auto)):
             if active:
-                self._box(cx - led_w / 2.0 - 2, led_y - 2, led_w + 4, 9, h, "10FF14", r=4, a=0.24 * labels_a)
-            self._box(cx - led_w / 2.0, led_y, led_w, 5, h, "10FF14" if active else "444444", r=2, a=labels_a)
+                self._box(cx - led_w / 2.0 - 5, led_y - 4, led_w + 10, 13, h, "18FF5A", r=6, a=0.14 * labels_a)
+                self._box(cx - led_w / 2.0 - 2, led_y - 2, led_w + 4, 9, h, "18FF5A", r=4, a=0.30 * labels_a)
+            self._box(cx - led_w / 2.0, led_y, led_w, 5, h, "18FF5A" if active else "343942", r=2.5, a=labels_a)
 
-        self._text("AUTO CLEAN", c_left, txt_y, h, 14 if L["landscape"] else 13, "FFFFFF", a=(0.94 if self.clean else 0.65) * labels_a)
+        self._text("AUTO CLEAN", c_left, txt_y, h, 14 if L["landscape"] else 13, "FFFFFF", a=(0.95 if self.clean else 0.62) * labels_a)
         power_label = "OFF" if self.power else "ON"
-        power_alpha = max(0.65 if not self.power else 0.0, 0.96 * max(controls_a * 0.55, labels_a))
+        power_alpha = max(0.68 if not self.power else 0.0, 0.96 * max(controls_a * 0.55, labels_a))
         self._text(power_label, c_mid, txt_y, h, 16 if L["landscape"] else 15, "FFFFFF", a=power_alpha)
-        self._text("AUTO AC", c_right, txt_y, h, 14 if L["landscape"] else 13, "FFFFFF", a=(0.94 if self.auto else 0.65) * labels_a)
+        self._text("AUTO AC", c_right, txt_y, h, 14 if L["landscape"] else 13, "FFFFFF", a=(0.95 if self.auto else 0.62) * labels_a)
 
     def redraw(self, *_):
         L = self._layout()
         w, h = L["w"], L["h"]
         s, ox, oy = self._transform(L)
         frame_a, controls_a, labels_a = boot_layer_alphas(self.boot)
+        g = bar_growth_factor(self.boot)
+        bar_scale = 0.10 + 0.90 * g
 
         self.canvas.clear()
         with self.canvas:
@@ -609,41 +787,78 @@ class Dashboard(Widget):
             Translate(ox, oy, 0)
             Scale(s, s, 1)
 
-            # Stage 1: outer glass frame arches & glows
+            # Stage 1: outer glass frame arches & cool-white edge glows
             self._draw_glass_frame(L, frame_a)
 
-            # Stage 3: PM 2.5 readout (strictly clamped within 20..100)
+            # Stage 3: PM 2.5 readout (strictly clamped within 20..100) with subtle OLED halo
             pm = int(round(clamp(self.pm25_pos, C.PM25_MIN, C.PM25_MAX)))
             pm_hex = pm25_color_hex(pm, power=self.power, good_max=C.PM25_GOOD_MAX)
-            self._text("PM 2.5", L["pm_cx"], L["pm_y"], h, L["pm_size"], "FFFFFF", a=labels_a)
-            self._text(str(pm), L["pm_cx"], L["pm_val_y"], h, L["pm_size"], pm_hex, a=labels_a, bold=True)
+            if self.power and labels_a > 0.01:
+                if pm <= C.PM25_GOOD_MAX:
+                    Color(*rgb(pm_hex, 0.06 * labels_a))
+                    Ellipse(pos=(L["pm_cx"] - 24, self._to_y(L["pm_val_y"], h) - 13), size=(48, 26))
+                else:
+                    Color(*rgb(pm_hex, 0.16 * labels_a))
+                    Ellipse(pos=(L["pm_cx"] - 32, self._to_y(L["pm_val_y"], h) - 18), size=(64, 36))
+            self._text("PM 2.5", L["pm_cx"], L["pm_y"], h, L["pm_size"], "F4F7FF", a=labels_a)
+            self._text(str(pm), L["pm_cx"], L["pm_val_y"], h, L["pm_size"] + 1, pm_hex, a=labels_a, bold=True)
 
-            # Seat panels
+            # Seat panels (flicker-free triangle_strip outlines + luminous blue bloom)
             self._draw_seat_panels(L, frame_a, controls_a, labels_a)
 
-            # Fan slider bar (Stage 1), icons & smooth handle (Stage 2)
+            # Fan slider bar (Stage 1: grows short -> long preserving exact taper slope)
             fcx = L["fan_cx"]
             ft, fb = L["fan_bar_top"], L["fan_bar_bot"]
             ftw, fbw = L["fan_bar_tw"] / 2.0, L["fan_bar_bw"] / 2.0
-            self._quad([(fcx - ftw, ft), (fcx + ftw, ft), (fcx + fbw, fb), (fcx - fbw, fb)], h, self.fan_tex, a=frame_a)
+            f_mid = (ft + fb) * 0.5
+            f_half = (fb - ft) * 0.5 * bar_scale
+            c_ft, c_fb = f_mid - f_half, f_mid + f_half
+            t0 = clamp((c_ft - ft) / max(fb - ft, 1e-6), 0.0, 1.0)
+            t1 = clamp((c_fb - ft) / max(fb - ft, 1e-6), 0.0, 1.0)
+            hw_top = ftw + (fbw - ftw) * t0
+            hw_bot = ftw + (fbw - ftw) * t1
+            self._quad(
+                [(fcx - hw_top, c_ft), (fcx + hw_top, c_ft), (fcx + hw_bot, c_fb), (fcx - hw_bot, c_fb)],
+                h,
+                self.fan_tex,
+                a=frame_a,
+            )
+
             hx, hy, hr = L["fan_hi_icon"]
             lx, ly, lr = L["fan_lo_icon"]
             self._fan_icon(hx, hy, hr, h, a=controls_a)
             self._fan_icon(lx, ly, lr, h, a=controls_a)
             fy = y_from_value(self.fan_pos, L["fan_top"], L["fan_bot"], C.FAN_MIN, C.FAN_MAX)
             fhw, fhh, fhs = L["fan_handle"]
-            self._handle(fcx, fy, fhw, fhh, h, str(int(round(self.fan_pos))), fhs, a=controls_a)
+            fan_glow = 0.14 + 0.24 * (clamp(self.fan_pos, C.FAN_MIN, C.FAN_MAX) / max(C.FAN_MAX, 1))
+            self._handle(fcx, fy, fhw, fhh, h, str(int(round(self.fan_pos))), fhs, a=controls_a, glow_hex="B8CEFF", glow_strength=fan_glow)
 
-            # Temperature slider bar (Stage 1), chevrons & handle (Stage 2)
+            # Temperature slider bar (Stage 1: grows short -> long from center)
             tcx = L["temp_cx"]
             tt, tb = L["temp_bar_top"], L["temp_bar_bot"]
             thw = L["temp_bar_w"] / 2.0
-            self._quad([(tcx - thw, tt), (tcx + thw, tt), (tcx + thw, tb), (tcx - thw, tb)], h, self.temp_tex, a=frame_a)
-            self._line([(tcx - 20, L["temp_hi_y"] + 8), (tcx, L["temp_hi_y"] - 8), (tcx + 20, L["temp_hi_y"] + 8)], h, "B50A18", a=0.95 * controls_a, w=1.7)
-            self._line([(tcx - 20, L["temp_lo_y"] - 8), (tcx, L["temp_lo_y"] + 8), (tcx + 20, L["temp_lo_y"] - 8)], h, "1428C8", a=0.95 * controls_a, w=1.7)
+            t_mid = (tt + tb) * 0.5
+            t_half = (tb - tt) * 0.5 * bar_scale
+            c_tt, c_tb = t_mid - t_half, t_mid + t_half
+            self._quad(
+                [(tcx - thw, c_tt), (tcx + thw, c_tt), (tcx + thw, c_tb), (tcx - thw, c_tb)],
+                h,
+                self.temp_tex,
+                a=frame_a,
+            )
+
+            # Luminous temperature chevrons with subtle glow pass
+            up_pts = [(tcx - 20, L["temp_hi_y"] + 8), (tcx, L["temp_hi_y"] - 8), (tcx + 20, L["temp_hi_y"] + 8)]
+            dn_pts = [(tcx - 20, L["temp_lo_y"] - 8), (tcx, L["temp_lo_y"] + 8), (tcx + 20, L["temp_lo_y"] - 8)]
+            self._line(up_pts, h, "FF2436", a=0.28 * controls_a, w=4.4)
+            self._line(up_pts, h, "FF2436", a=0.96 * controls_a, w=1.8)
+            self._line(dn_pts, h, "1F5CFF", a=0.28 * controls_a, w=4.4)
+            self._line(dn_pts, h, "1F5CFF", a=0.96 * controls_a, w=1.8)
+
             ty = y_from_value(self.temp_pos, L["temp_top"], L["temp_bot"], C.TEMP_MIN, C.TEMP_MAX)
             thw_b, thh_b, ths_b = L["temp_handle"]
-            self._handle(tcx, ty, thw_b, thh_b, h, format_temp(self.temp_pos), ths_b, a=controls_a)
+            t_glow = temp_glow_hex(self.temp_pos, C.TEMP_MIN, C.TEMP_MAX)
+            self._handle(tcx, ty, thw_b, thh_b, h, format_temp(self.temp_pos), ths_b, a=controls_a, glow_hex=t_glow, glow_strength=0.40)
 
             # Bottom control bar (Stage 3 + persistent wake ON label when powered off)
             self._draw_bottom_bar(L, controls_a, labels_a)
@@ -662,6 +877,8 @@ class Dashboard(Widget):
     def _release_slider(self):
         self._active_touch_uid = None
         self._active_slider = None
+        self._drag_moved = False
+        self._last_sample = None
 
     def press_button(self, name):
         self._stop_demo()
@@ -669,6 +886,7 @@ class Dashboard(Widget):
             if not self._can_tap("power", self._power_cooldown):
                 return
             self._release_slider()
+            self._cancel_slider_physics()
             Animation.cancel_all(self, "boot", "fan_pos", "temp_pos", "pm25_pos")
             self.power = not self.power
             self.ctl.set_power(self.power)
@@ -696,16 +914,10 @@ class Dashboard(Widget):
         s, ox, oy = self._transform(L)
         return (touch.x - ox) / s, L["h"] - (touch.y - oy) / s
 
-    def _slide(self, name, y, L):
-        if not self.power:
-            return
+    def _slider_value_at(self, name, y, L):
         if name == "fan":
-            pos = float_from_y(y, L["fan_top"], L["fan_bot"], C.FAN_MIN, C.FAN_MAX)
-            self.fan_pos = pos
-            self.pm25_pos = pm25_from_fan(pos, C.FAN_MIN, C.FAN_MAX, C.PM25_MIN, C.PM25_MAX)
-        else:
-            pos = float_from_y(y, L["temp_top"], L["temp_bot"], C.TEMP_MIN, C.TEMP_MAX)
-            self.temp_pos = round(pos, 1)
+            return float_from_y(y, L["fan_top"], L["fan_bot"], C.FAN_MIN, C.FAN_MAX)
+        return float_from_y(y, L["temp_top"], L["temp_bot"], C.TEMP_MIN, C.TEMP_MAX)
 
     def _bottom_button_at(self, x, y, L):
         """Return 'clean', 'power', 'auto', or None — strictly inside the visible button bounds."""
@@ -805,25 +1017,39 @@ class Dashboard(Widget):
                 self._animate_temp_to(C.TEMP_MIN)
             return True
 
-        # Sliders (tight to visible handle width & vertical bar range)
+        # Sliders (tight to visible handle width & vertical bar range) with smooth glide + inertia
         if L["fan_bar_top"] <= y <= L["fan_bar_bot"] and abs(x - fcx) <= fhw * 0.5 + 2:
             self._stop_demo()
-            Animation.cancel_all(self, "fan_pos", "pm25_pos")
+            self._cancel_slider_physics("fan")
+            now = time.monotonic()
+            v = self._slider_value_at("fan", y, L)
             self._active_touch_uid = touch.uid
             self._active_slider = "fan"
+            self._drag_start_y = y
+            self._drag_moved = False
+            self._last_sample = (now, v)
+            self._last_move_ts = now
             touch.grab(self)
             touch.ud["slider"] = "fan"
-            self._slide("fan", y, L)
+            touch.ud["down_target"] = int(round(v))
+            self._start_glide("fan", touch.ud["down_target"])
             return True
 
         if L["temp_bar_top"] <= y <= L["temp_bar_bot"] and abs(x - tcx) <= thw_b * 0.5 + 2:
             self._stop_demo()
-            Animation.cancel_all(self, "temp_pos")
+            self._cancel_slider_physics("temp")
+            now = time.monotonic()
+            v = self._slider_value_at("temp", y, L)
             self._active_touch_uid = touch.uid
             self._active_slider = "temp"
+            self._drag_start_y = y
+            self._drag_moved = False
+            self._last_sample = (now, v)
+            self._last_move_ts = now
             touch.grab(self)
             touch.ud["slider"] = "temp"
-            self._slide("temp", y, L)
+            touch.ud["down_target"] = round(v, 1)
+            self._start_glide("temp", touch.ud["down_target"])
             return True
 
         # PM 2.5 readout (strictly on the text/number area)
@@ -846,10 +1072,45 @@ class Dashboard(Widget):
         return False
 
     def on_touch_move(self, touch):
-        if touch.grab_current is not self or touch.uid != self._active_touch_uid:
+        if touch.grab_current is not self or touch.uid != self._active_touch_uid or not self.power:
             return False
         L = self._layout()
-        self._slide(touch.ud["slider"], self._ref(touch, L)[1], L)
+        name = touch.ud["slider"]
+        y = self._ref(touch, L)[1]
+        v = self._slider_value_at(name, y, L)
+        now = time.monotonic()
+
+        if not self._drag_moved and abs(y - self._drag_start_y) >= 6.0:
+            self._drag_moved = True
+            if name == "fan":
+                self._fan_glide = None
+            else:
+                self._temp_glide = None
+
+        if self._drag_moved:
+            if self._last_sample is not None:
+                dt = now - self._last_sample[0]
+                if dt >= 0.004:
+                    inst_vel = (v - self._last_sample[1]) / dt
+                    if name == "fan":
+                        max_vel = 24.0
+                        inst_vel = clamp(inst_vel, -max_vel, max_vel)
+                        self._fan_vel = 0.55 * self._fan_vel + 0.45 * inst_vel
+                    else:
+                        max_vel = 32.0
+                        inst_vel = clamp(inst_vel, -max_vel, max_vel)
+                        self._temp_vel = 0.55 * self._temp_vel + 0.45 * inst_vel
+                    self._last_sample = (now, v)
+                    self._last_move_ts = now
+            else:
+                self._last_sample = (now, v)
+                self._last_move_ts = now
+
+            if name == "fan":
+                self._fan_target = v
+            else:
+                self._temp_target = v
+            self._ensure_physics()
         return True
 
     def on_touch_up(self, touch):
@@ -858,7 +1119,30 @@ class Dashboard(Widget):
         name = touch.ud.get("slider")
         touch.ungrab(self)
         if touch.uid == self._active_touch_uid:
+            moved = self._drag_moved
+            last_ts = self._last_move_ts
             self._release_slider()
-            if name == "fan" and self.power:
-                self._animate_fan_to(int(round(self.fan_pos)), duration=0.14)
+            if not self.power:
+                self._cancel_slider_physics()
+                return True
+            if moved:
+                paused = (time.monotonic() - last_ts) > 0.12
+                if name == "fan":
+                    self._fan_target = None
+                    if paused:
+                        self._fan_vel = 0.0
+                    if abs(self._fan_vel) < C.SLIDER_VEL_MIN:
+                        self._fan_vel = 0.0
+                        self._start_glide("fan", int(round(self.fan_pos)), duration=0.16)
+                    else:
+                        self._ensure_physics()
+                elif name == "temp":
+                    self._temp_target = None
+                    if paused:
+                        self._temp_vel = 0.0
+                    if abs(self._temp_vel) < C.SLIDER_VEL_MIN:
+                        self._temp_vel = 0.0
+                        self.temp_pos = round(clamp(self.temp_pos, C.TEMP_MIN, C.TEMP_MAX), 1)
+                    else:
+                        self._ensure_physics()
         return True
