@@ -48,10 +48,16 @@ PM25_DEMO = 20           # starting cabin reading (matches video boot)
 PM25_GOOD_MAX = 99       # green when 20..99, red when 100
 
 # Staged automotive startup / power fade & smooth slider animation durations (seconds)
-BOOT_FADE_DURATION = 2.8
-POWER_FADE_DURATION = 1.0
-FAN_SWEEP_DURATION = 0.95
-TEMP_SWEEP_DURATION = 0.90
+BOOT_FADE_DURATION = 2.6
+POWER_FADE_DURATION = 0.85
+FAN_SWEEP_DURATION = 0.90
+TEMP_SWEEP_DURATION = 0.85
+
+# Light-friction inertial / momentum slider physics
+SLIDER_FRICTION = 6.5            # higher = shorter coast, lower = longer glide
+SLIDER_VEL_MIN = 0.08            # stop threshold (value units/sec)
+SLIDER_TAP_MIN_DUR = 0.22        # crisp ease-out deceleration on short taps
+SLIDER_TAP_MAX_DUR = 0.50        # max ease-out glide duration across full bar
 
 # Raspberry Pi 5-inch DSI target frame rate & capacitive touch padding
 TARGET_FPS = 60
