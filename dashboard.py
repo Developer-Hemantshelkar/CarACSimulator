@@ -34,6 +34,8 @@ from logic import (
     format_temp,
     pm25_color_hex,
     pm25_from_fan,
+    seat_level_from_slider,
+    slider_value_for_seat_level,
     temp_glow_hex,
     y_from_value,
 )
@@ -263,11 +265,19 @@ class Dashboard(Widget):
 
     def _on_fan_pos(self, *_):
         self.ctl.set_fan_speed(int(round(self.fan_pos)))
+        left_lvl = seat_level_from_slider(self.fan_pos, C.FAN_MIN, C.FAN_MAX)
+        if self.seats[0] != left_lvl:
+            self.seats[0] = left_lvl
+            self.ctl.set_seat_level(0, left_lvl)
         if not self._suppress_redraw:
             self.redraw()
 
     def _on_temp_pos(self, *_):
         self.ctl.set_temperature(round(self.temp_pos, 1))
+        right_lvl = seat_level_from_slider(self.temp_pos, C.TEMP_MIN, C.TEMP_MAX)
+        if self.seats[1] != right_lvl:
+            self.seats[1] = right_lvl
+            self.ctl.set_seat_level(1, right_lvl)
         if not self._suppress_redraw:
             self.redraw()
 
@@ -446,7 +456,10 @@ class Dashboard(Widget):
         self.power = True
         self.clean = True
         self.auto = True
-        self.seats = [0, 2]
+        self.seats = [
+            seat_level_from_slider(0.0, C.FAN_MIN, C.FAN_MAX),
+            seat_level_from_slider(22.5, C.TEMP_MIN, C.TEMP_MAX),
+        ]
         self.boot = 1.0
         self.fan_pos = 0.0
         self.pm25_pos = 20.0
@@ -471,9 +484,6 @@ class Dashboard(Widget):
                 f = (t - 0.8) / 2.0
                 self.fan_pos = 7.0 * f
                 self.pm25_pos = pm25_from_fan(self.fan_pos, C.FAN_MIN, C.FAN_MAX, C.PM25_MIN, C.PM25_MAX)
-                if self.fan_pos >= 5.5 and self.seats[0] != 2:
-                    self.seats[0] = 2
-                    self.ctl.set_seat_level(0, 2)
             elif t < 4.6:
                 self.fan_pos = 7.0
                 self.pm25_pos = 100.0
@@ -794,12 +804,8 @@ class Dashboard(Widget):
             pm = int(round(clamp(self.pm25_pos, C.PM25_MIN, C.PM25_MAX)))
             pm_hex = pm25_color_hex(pm, power=self.power, good_max=C.PM25_GOOD_MAX)
             if self.power and labels_a > 0.01:
-                if pm <= C.PM25_GOOD_MAX:
-                    Color(*rgb(pm_hex, 0.06 * labels_a))
-                    Ellipse(pos=(L["pm_cx"] - 24, self._to_y(L["pm_val_y"], h) - 13), size=(48, 26))
-                else:
-                    Color(*rgb(pm_hex, 0.16 * labels_a))
-                    Ellipse(pos=(L["pm_cx"] - 32, self._to_y(L["pm_val_y"], h) - 18), size=(64, 36))
+                Color(*rgb(pm_hex, 0.06 * labels_a))
+                Ellipse(pos=(L["pm_cx"] - 24, self._to_y(L["pm_val_y"], h) - 13), size=(48, 26))
             self._text("PM 2.5", L["pm_cx"], L["pm_y"], h, L["pm_size"], "F4F7FF", a=labels_a)
             self._text(str(pm), L["pm_cx"], L["pm_val_y"], h, L["pm_size"] + 1, pm_hex, a=labels_a, bold=True)
 
@@ -1061,12 +1067,24 @@ class Dashboard(Widget):
             return True
 
         # Side seat ventilation panels (strictly inside the sloped visible outline)
+        # Clicking left seat smoothly drives the Fan slider (0 -> 2 -> 4 -> 7 -> 0);
+        # clicking right seat smoothly drives the Temp slider (19.0 -> 21.5 -> 24.5 -> 28.0 -> 19.0°C).
         side = self._seat_panel_side(x, y, L)
         if side is not None:
             if self._can_tap(f"seat_{side}", 0.25):
-                self.seats[side] = (self.seats[side] + 1) % 4
-                self.ctl.set_seat_level(side, self.seats[side])
-                self.redraw()
+                self._stop_demo()
+                if side == 0:
+                    base_val = self._fan_glide["target"] if self._fan_glide is not None else self.fan_pos
+                    cur_lvl = seat_level_from_slider(base_val, C.FAN_MIN, C.FAN_MAX)
+                    next_lvl = (cur_lvl + 1) % 4
+                    target_fan = slider_value_for_seat_level(next_lvl, C.FAN_MIN, C.FAN_MAX, step=1)
+                    self._animate_fan_to(target_fan)
+                else:
+                    base_val = self._temp_glide["target"] if self._temp_glide is not None else self.temp_pos
+                    cur_lvl = seat_level_from_slider(base_val, C.TEMP_MIN, C.TEMP_MAX)
+                    next_lvl = (cur_lvl + 1) % 4
+                    target_temp = slider_value_for_seat_level(next_lvl, C.TEMP_MIN, C.TEMP_MAX, step=0.5)
+                    self._animate_temp_to(target_temp)
             return True
 
         return False
