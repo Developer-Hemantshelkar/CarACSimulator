@@ -39,7 +39,7 @@ INIT_TEMP = 22.5
 INIT_POWER = True
 INIT_AUTO_CLEAN = True
 INIT_AUTO_AC = True
-INIT_SEATS = [0, 2]      # [left_level, right_level], each 0..3
+INIT_SEATS = [0, 1]      # [left_level from fan=0, right_level from temp=22.5], each 0..3
 
 # PM 2.5 simulation / display settings (strictly clamped within 20..100)
 PM25_MIN = 20
