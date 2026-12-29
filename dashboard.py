@@ -34,8 +34,6 @@ from logic import (
     format_temp,
     pm25_color_hex,
     pm25_from_fan,
-    seat_level_from_slider,
-    slider_value_for_seat_level,
     temp_glow_hex,
     y_from_value,
 )
@@ -265,19 +263,11 @@ class Dashboard(Widget):
 
     def _on_fan_pos(self, *_):
         self.ctl.set_fan_speed(int(round(self.fan_pos)))
-        left_lvl = seat_level_from_slider(self.fan_pos, C.FAN_MIN, C.FAN_MAX)
-        if self.seats[0] != left_lvl:
-            self.seats[0] = left_lvl
-            self.ctl.set_seat_level(0, left_lvl)
         if not self._suppress_redraw:
             self.redraw()
 
     def _on_temp_pos(self, *_):
         self.ctl.set_temperature(round(self.temp_pos, 1))
-        right_lvl = seat_level_from_slider(self.temp_pos, C.TEMP_MIN, C.TEMP_MAX)
-        if self.seats[1] != right_lvl:
-            self.seats[1] = right_lvl
-            self.ctl.set_seat_level(1, right_lvl)
         if not self._suppress_redraw:
             self.redraw()
 
@@ -332,17 +322,16 @@ class Dashboard(Widget):
     def _tick_physics(self, dt):
         dt = clamp(dt, 1.0 / 240.0, 0.05)
         changed = False
-        friction_decay = math.exp(-C.SLIDER_FRICTION * dt)
-        follow_blend = 1.0 - math.exp(-22.0 * dt)  # silky ~0.31-0.42 EMA chase at 60Hz
+        follow_blend = 1.0 - math.exp(-18.5 * dt)  # smooth, taut damped drag response
 
         self._suppress_redraw = True
         try:
-            # --- Fan slider ---
+            # --- Fan slider (inertial / momentum dragging + friction + ease-out) ---
             if self._fan_glide is not None:
                 g = self._fan_glide
                 g["elapsed"] += dt
                 raw = clamp(g["elapsed"] / g["dur"], 0.0, 1.0)
-                eased = 1.0 - (1.0 - raw) ** 3  # ease-out cubic deceleration
+                eased = 1.0 - (1.0 - raw) ** 4  # ease-out quartic silky landing
                 nf = g["start"] + (g["target"] - g["start"]) * eased
                 self.fan_pos = nf
                 self.pm25_pos = pm25_from_fan(nf, C.FAN_MIN, C.FAN_MAX, C.PM25_MIN, C.PM25_MAX)
@@ -357,6 +346,10 @@ class Dashboard(Widget):
                     self.pm25_pos = pm25_from_fan(nf, C.FAN_MIN, C.FAN_MAX, C.PM25_MIN, C.PM25_MAX)
                     changed = True
             elif abs(self._fan_vel) >= C.SLIDER_VEL_MIN:
+                # Extra gentle damping as coast approaches slider bounds
+                edge_dist = min(self.fan_pos - C.FAN_MIN, C.FAN_MAX - self.fan_pos)
+                edge_factor = 1.45 if edge_dist < 0.35 else 1.0
+                self._fan_vel *= math.exp(-C.SLIDER_FRICTION * edge_factor * dt)
                 nf = self.fan_pos + self._fan_vel * dt
                 if nf <= C.FAN_MIN:
                     nf = float(C.FAN_MIN)
@@ -364,8 +357,6 @@ class Dashboard(Widget):
                 elif nf >= C.FAN_MAX:
                     nf = float(C.FAN_MAX)
                     self._fan_vel = 0.0
-                else:
-                    self._fan_vel *= friction_decay
                 self.fan_pos = nf
                 self.pm25_pos = pm25_from_fan(nf, C.FAN_MIN, C.FAN_MAX, C.PM25_MIN, C.PM25_MAX)
                 changed = True
@@ -374,14 +365,14 @@ class Dashboard(Widget):
                     # Gently settle fan onto nearest integer notch once momentum fades
                     notch = int(round(self.fan_pos))
                     if abs(self.fan_pos - notch) > 0.01:
-                        self._start_glide("fan", notch, duration=0.16)
+                        self._start_glide("fan", notch, duration=0.20)
 
-            # --- Temperature slider ---
+            # --- Temperature slider (inertial / momentum dragging + friction + ease-out) ---
             if self._temp_glide is not None:
                 g = self._temp_glide
                 g["elapsed"] += dt
                 raw = clamp(g["elapsed"] / g["dur"], 0.0, 1.0)
-                eased = 1.0 - (1.0 - raw) ** 3  # ease-out cubic deceleration
+                eased = 1.0 - (1.0 - raw) ** 4  # ease-out quartic silky landing
                 self.temp_pos = g["start"] + (g["target"] - g["start"]) * eased
                 changed = True
                 if raw >= 1.0:
@@ -393,6 +384,9 @@ class Dashboard(Widget):
                     self.temp_pos = clamp(self.temp_pos + diff * follow_blend, C.TEMP_MIN, C.TEMP_MAX)
                     changed = True
             elif abs(self._temp_vel) >= C.SLIDER_VEL_MIN:
+                edge_dist = min(self.temp_pos - C.TEMP_MIN, C.TEMP_MAX - self.temp_pos)
+                edge_factor = 1.45 if edge_dist < 0.45 else 1.0
+                self._temp_vel *= math.exp(-C.SLIDER_FRICTION * edge_factor * dt)
                 nt = self.temp_pos + self._temp_vel * dt
                 if nt <= C.TEMP_MIN:
                     nt = float(C.TEMP_MIN)
@@ -400,8 +394,6 @@ class Dashboard(Widget):
                 elif nt >= C.TEMP_MAX:
                     nt = float(C.TEMP_MAX)
                     self._temp_vel = 0.0
-                else:
-                    self._temp_vel *= friction_decay
                 self.temp_pos = nt
                 changed = True
                 if abs(self._temp_vel) < C.SLIDER_VEL_MIN:
@@ -456,10 +448,7 @@ class Dashboard(Widget):
         self.power = True
         self.clean = True
         self.auto = True
-        self.seats = [
-            seat_level_from_slider(0.0, C.FAN_MIN, C.FAN_MAX),
-            seat_level_from_slider(22.5, C.TEMP_MIN, C.TEMP_MAX),
-        ]
+        self.seats = [0, 2]
         self.boot = 1.0
         self.fan_pos = 0.0
         self.pm25_pos = 20.0
@@ -484,6 +473,9 @@ class Dashboard(Widget):
                 f = (t - 0.8) / 2.0
                 self.fan_pos = 7.0 * f
                 self.pm25_pos = pm25_from_fan(self.fan_pos, C.FAN_MIN, C.FAN_MAX, C.PM25_MIN, C.PM25_MAX)
+                if self.fan_pos >= 5.5 and self.seats[0] != 2:
+                    self.seats[0] = 2
+                    self.ctl.set_seat_level(0, 2)
             elif t < 4.6:
                 self.fan_pos = 7.0
                 self.pm25_pos = 100.0
@@ -995,32 +987,36 @@ class Dashboard(Widget):
         fhw, _, _ = L["fan_handle"]
         thw_b, _, _ = L["temp_handle"]
 
-        # Upper (big) fan icon -> smooth glide to highest (7) & PM2.5 -> 100
+        # Upper (big) fan icon -> smooth single-level increment (+1) up to 7 & linked PM2.5
         if abs(x - fcx) <= fhi_r + 8 and abs(y - fhi_y) <= fhi_r + 8:
             if self._can_tap("fan_hi", 0.25):
                 self._stop_demo()
-                self._animate_fan_to(C.FAN_MAX, duration=C.FAN_SWEEP_DURATION)
+                base = int(round(self._fan_glide["target"])) if self._fan_glide is not None else int(round(self.fan_pos))
+                self._start_glide("fan", clamp(base + 1, C.FAN_MIN, C.FAN_MAX))
             return True
 
-        # Lower (small) fan icon -> smooth return to default (0) & PM2.5 -> 20
+        # Lower (small) fan icon -> smooth single-level decrement (-1) down to 0 & linked PM2.5
         if abs(x - fcx) <= flo_r + 10 and abs(y - flo_y) <= flo_r + 10:
             if self._can_tap("fan_lo", 0.25):
                 self._stop_demo()
-                self._animate_fan_to(C.FAN_DEFAULT, duration=C.FAN_SWEEP_DURATION)
+                base = int(round(self._fan_glide["target"])) if self._fan_glide is not None else int(round(self.fan_pos))
+                self._start_glide("fan", clamp(base - 1, C.FAN_MIN, C.FAN_MAX))
             return True
 
-        # Temperature UP chevron (^) -> smooth glide all the way up to max (28.0°C)
+        # Temperature UP chevron (^) -> smooth single-step increment (+0.5°C) up to 28.0°C
         if abs(x - tcx) <= 28 and abs(y - L["temp_hi_y"]) <= 16:
             if self._can_tap("temp_hi", 0.25):
                 self._stop_demo()
-                self._animate_temp_to(C.TEMP_MAX)
+                base = self._temp_glide["target"] if self._temp_glide is not None else self.temp_pos
+                self._start_glide("temp", round(clamp(base + C.TEMP_BUTTON_STEP, C.TEMP_MIN, C.TEMP_MAX), 1))
             return True
 
-        # Temperature DOWN chevron (v) -> smooth glide all the way down to min (19.0°C)
+        # Temperature DOWN chevron (v) -> smooth single-step decrement (-0.5°C) down to 19.0°C
         if abs(x - tcx) <= 28 and abs(y - L["temp_lo_y"]) <= 16:
             if self._can_tap("temp_lo", 0.25):
                 self._stop_demo()
-                self._animate_temp_to(C.TEMP_MIN)
+                base = self._temp_glide["target"] if self._temp_glide is not None else self.temp_pos
+                self._start_glide("temp", round(clamp(base - C.TEMP_BUTTON_STEP, C.TEMP_MIN, C.TEMP_MAX), 1))
             return True
 
         # Sliders (tight to visible handle width & vertical bar range) with smooth glide + inertia
@@ -1067,24 +1063,12 @@ class Dashboard(Widget):
             return True
 
         # Side seat ventilation panels (strictly inside the sloped visible outline)
-        # Clicking left seat smoothly drives the Fan slider (0 -> 2 -> 4 -> 7 -> 0);
-        # clicking right seat smoothly drives the Temp slider (19.0 -> 21.5 -> 24.5 -> 28.0 -> 19.0°C).
         side = self._seat_panel_side(x, y, L)
         if side is not None:
             if self._can_tap(f"seat_{side}", 0.25):
-                self._stop_demo()
-                if side == 0:
-                    base_val = self._fan_glide["target"] if self._fan_glide is not None else self.fan_pos
-                    cur_lvl = seat_level_from_slider(base_val, C.FAN_MIN, C.FAN_MAX)
-                    next_lvl = (cur_lvl + 1) % 4
-                    target_fan = slider_value_for_seat_level(next_lvl, C.FAN_MIN, C.FAN_MAX, step=1)
-                    self._animate_fan_to(target_fan)
-                else:
-                    base_val = self._temp_glide["target"] if self._temp_glide is not None else self.temp_pos
-                    cur_lvl = seat_level_from_slider(base_val, C.TEMP_MIN, C.TEMP_MAX)
-                    next_lvl = (cur_lvl + 1) % 4
-                    target_temp = slider_value_for_seat_level(next_lvl, C.TEMP_MIN, C.TEMP_MAX, step=0.5)
-                    self._animate_temp_to(target_temp)
+                self.seats[side] = (self.seats[side] + 1) % 4
+                self.ctl.set_seat_level(side, self.seats[side])
+                self.redraw()
             return True
 
         return False
@@ -1111,13 +1095,13 @@ class Dashboard(Widget):
                 if dt >= 0.004:
                     inst_vel = (v - self._last_sample[1]) / dt
                     if name == "fan":
-                        max_vel = 24.0
+                        max_vel = 22.0
                         inst_vel = clamp(inst_vel, -max_vel, max_vel)
-                        self._fan_vel = 0.55 * self._fan_vel + 0.45 * inst_vel
+                        self._fan_vel = 0.65 * self._fan_vel + 0.35 * inst_vel
                     else:
-                        max_vel = 32.0
+                        max_vel = 28.0
                         inst_vel = clamp(inst_vel, -max_vel, max_vel)
-                        self._temp_vel = 0.55 * self._temp_vel + 0.45 * inst_vel
+                        self._temp_vel = 0.65 * self._temp_vel + 0.35 * inst_vel
                     self._last_sample = (now, v)
                     self._last_move_ts = now
             else:
@@ -1151,7 +1135,7 @@ class Dashboard(Widget):
                         self._fan_vel = 0.0
                     if abs(self._fan_vel) < C.SLIDER_VEL_MIN:
                         self._fan_vel = 0.0
-                        self._start_glide("fan", int(round(self.fan_pos)), duration=0.16)
+                        self._start_glide("fan", int(round(self.fan_pos)), duration=0.20)
                     else:
                         self._ensure_physics()
                 elif name == "temp":
