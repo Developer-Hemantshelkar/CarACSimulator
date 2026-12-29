@@ -39,7 +39,7 @@ INIT_TEMP = 22.5
 INIT_POWER = True
 INIT_AUTO_CLEAN = True
 INIT_AUTO_AC = True
-INIT_SEATS = [0, 1]      # [left_level from fan=0, right_level from temp=22.5], each 0..3
+INIT_SEATS = [0, 2]      # [left_level, right_level], each 0..3
 
 # PM 2.5 simulation / display settings (strictly clamped within 20..100)
 PM25_MIN = 20
@@ -53,11 +53,11 @@ POWER_FADE_DURATION = 0.85
 FAN_SWEEP_DURATION = 0.90
 TEMP_SWEEP_DURATION = 0.85
 
-# Light-friction inertial / momentum slider physics
-SLIDER_FRICTION = 6.5            # higher = shorter coast, lower = longer glide
-SLIDER_VEL_MIN = 0.08            # stop threshold (value units/sec)
-SLIDER_TAP_MIN_DUR = 0.22        # crisp ease-out deceleration on short taps
-SLIDER_TAP_MAX_DUR = 0.50        # max ease-out glide duration across full bar
+# Inertial / momentum slider physics (balanced friction/damping + smooth ease-out)
+SLIDER_FRICTION = 5.4            # slightly firmer damping for smooth, controlled coasting
+SLIDER_VEL_MIN = 0.06            # whisper-soft stop threshold without lingering creep
+SLIDER_TAP_MIN_DUR = 0.26        # smooth ease-out deceleration on short taps
+SLIDER_TAP_MAX_DUR = 0.56        # silky ease-out glide duration across full bar
 
 # Raspberry Pi 5-inch DSI target frame rate & capacitive touch padding
 TARGET_FPS = 60
