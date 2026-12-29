@@ -110,39 +110,3 @@ def auto_clean_target_fan(pm25, current_fan, max_fan=7):
     if pm25 >= 25:
         return max(current_fan, 2)
     return current_fan
-
-
-def seat_level_from_slider(value, lo, hi):
-    """Map slider value in [lo..hi] to seat blue indicator level (0..3):
-    - at lo (0 or 19.0°C): 0 buttons on
-    - above lo up to midpoint: 1st button on
-    - from midpoint up to below hi: 2nd button on
-    - at hi (7 or 28.0°C): 3rd button on
-    """
-    ratio = clamp((float(value) - float(lo)) / max(float(hi) - float(lo), 1e-6), 0.0, 1.0)
-    if ratio <= 0.01:
-        return 0
-    if ratio < 0.50:
-        return 1
-    if ratio < 0.99:
-        return 2
-    return 3
-
-
-def slider_value_for_seat_level(level, lo, hi, step=None):
-    """Inverse of seat_level_from_slider: return canonical slider target for seat level 0..3."""
-    lvl = int(clamp(level, 0, 3))
-    lo_f, hi_f = float(lo), float(hi)
-    span = hi_f - lo_f
-    targets = {
-        0: lo_f,
-        1: lo_f + span * 0.28,
-        2: lo_f + span * 0.60,
-        3: hi_f,
-    }
-    val = targets[lvl]
-    if step == 1:
-        return int(round(val))
-    if step is not None and step > 0:
-        return round(round(val / step) * step, 2)
-    return val
