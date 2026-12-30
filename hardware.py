@@ -4,7 +4,7 @@
 class MockController:
     """Stores AC control state and simulates realistic PM2.5 air-quality readings."""
 
-    def __init__(self, pm25=20):
+    def __init__(self, pm25=0):
         self.state = {
             "fan": 0,
             "temperature": 22.5,
@@ -36,12 +36,12 @@ class MockController:
         self.state[key] = int(level)
 
     def set_pm25(self, value):
-        self._pm25 = max(20.0, min(100.0, float(value)))
+        self._pm25 = max(0.0, min(100.0, float(value)))
 
     def get_pm25(self):
-        return int(round(max(20.0, min(100.0, self._pm25))))
+        return int(round(max(0.0, min(100.0, self._pm25))))
 
     def step_simulation(self, dt):
-        """Optional gentle drift keeping cabin PM2.5 strictly within 20..100."""
-        self._pm25 = max(20.0, min(100.0, self._pm25))
+        """Optional gentle drift keeping cabin PM2.5 strictly within 0..100."""
+        self._pm25 = max(0.0, min(100.0, self._pm25))
         return self.get_pm25()
