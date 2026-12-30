@@ -41,11 +41,12 @@ INIT_AUTO_CLEAN = True
 INIT_AUTO_AC = True
 INIT_SEATS = [0, 2]      # [left_level, right_level], each 0..3
 
-# PM 2.5 simulation / display settings (strictly clamped within 20..100)
-PM25_MIN = 20
+# PM 2.5 simulation / display settings (0..100: 0, 1*14..6*14, 7->100)
+PM25_MIN = 0
 PM25_MAX = 100
-PM25_DEMO = 20           # starting cabin reading (matches video boot)
-PM25_GOOD_MAX = 99       # green when 20..99, red when 100
+PM25_STEP_PER_FAN = 14
+PM25_DEMO = 0            # starting cabin reading at fan 0
+PM25_GOOD_MAX = 99       # green when 0..99, red when 100
 
 # Staged automotive startup / power fade & smooth slider animation durations (seconds)
 BOOT_FADE_DURATION = 2.6
