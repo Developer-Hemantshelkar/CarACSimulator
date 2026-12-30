@@ -48,10 +48,10 @@ python -m pytest
 ```
 
 ## Controls
-- **Fan Slider (left)**: smooth drag with light friction, ease-out deceleration, and inertial momentum gliding between `0` and `7` (settles gently onto the nearest notch). Sliding smoothly increments/decrements `PM 2.5` strictly within **20–100** (emerald green `20–99`, ruby red `100`).
-- **Upper / Lower Fan Icons**: tap the upper fan icon to smoothly glide to **7** (`PM 2.5` → **100**); tap the lower fan icon to smoothly return to default **0** (`PM 2.5` → **20**).
-- **Temperature Slider (right)**: smooth drag with light friction, ease-out deceleration, and inertial momentum gliding between `19.0°C` and `28.0°C` (`0.1°C` precision). Tapping the red `^` arrow smoothly glides up to **`28.0°C`**; tapping the blue `v` arrow smoothly glides down to **`19.0°C`**.
-- **PM 2.5 (top center)**: strictly **20–100**; tap directly on the readout to smoothly sweep between `20` and `100`.
+- **Fan Slider (left)**: smooth drag with balanced friction, ease-out deceleration, and inertial momentum gliding between `0` and `7` (settles gently onto the nearest notch). Sliding smoothly increments/decrements `PM 2.5` within **0–100** (`0 → 0`, `1 → 14`, `2 → 28`, `3 → 42`, `4 → 56`, `5 → 70`, `6 → 84`, `7 → 100`; emerald green `0–99`, ruby red `100`).
+- **Upper / Lower Fan Icons**: tap the upper or lower fan icon to smoothly step fan speed up or down by **1 level** (`0–7`, with `PM 2.5` updating along with it).
+- **Temperature Slider (right)**: smooth drag with balanced friction, ease-out deceleration, and inertial momentum gliding between `19.0°C` and `28.0°C` (`0.1°C` precision). Tapping the red `^` or blue `v` arrow smoothly steps temperature up or down by **`0.5°C`**.
+- **PM 2.5 (top center)**: strictly **0–100**; tap directly on the readout to smoothly sweep between `0` and `100`.
 - **Seat Ventilation Panels (left & right)**: tap strictly inside either sloped panel to cycle cooling level (`0 → 1 → 2 → 3 → 0`).
 - **Startup Animation**: staggered OLED ignition fade-in with both slider bars growing smoothly from short to full length.
 - **Bottom Bar**: `AUTO CLEAN` (toggles indicator only), center power button (**shows `OFF` when screen is on, `ON` when screen is off**), `AUTO AC` (toggles indicator only). Each control only responds directly on its visible button area—empty surrounding space is ignored.
