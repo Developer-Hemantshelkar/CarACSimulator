@@ -75,7 +75,7 @@ class Dashboard(Widget):
     boot = NumericProperty(0.0)         # 0.0 = pure black, 1.0 = full OLED brightness (staged ignition)
     fan_pos = NumericProperty(0.0)      # continuous fan position [0.0 .. 7.0] for silky sliding
     temp_pos = NumericProperty(22.5)    # continuous temp position [19.0 .. 28.0]
-    pm25_pos = NumericProperty(20.0)    # continuous PM2.5 reading strictly in [20.0 .. 100.0]
+    pm25_pos = NumericProperty(0.0)     # continuous PM2.5 reading strictly in [0.0 .. 100.0]
 
     def __init__(self, controller, skip_boot_anim=False, **kw):
         super().__init__(**kw)
@@ -451,7 +451,7 @@ class Dashboard(Widget):
         self.seats = [0, 2]
         self.boot = 1.0
         self.fan_pos = 0.0
-        self.pm25_pos = 20.0
+        self.pm25_pos = 0.0
         self.temp_pos = 22.5
         self._sync_controller()
         self._demo_elapsed = 0.0
@@ -482,7 +482,7 @@ class Dashboard(Widget):
             elif t < 8.0:
                 f = (t - 4.6) / 3.4
                 self.fan_pos = 7.0 - 2.0 * f
-                self.pm25_pos = 100.0 - 30.0 * f
+                self.pm25_pos = pm25_from_fan(self.fan_pos, C.FAN_MIN, C.FAN_MAX, C.PM25_MIN, C.PM25_MAX)
             elif t < 10.2:
                 f = (t - 8.0) / 2.2
                 self.temp_pos = 22.5 + (28.0 - 22.5) * f
@@ -792,7 +792,7 @@ class Dashboard(Widget):
             # Stage 1: outer glass frame arches & cool-white edge glows
             self._draw_glass_frame(L, frame_a)
 
-            # Stage 3: PM 2.5 readout (strictly clamped within 20..100) with subtle OLED halo
+            # Stage 3: PM 2.5 readout (strictly clamped within 0..100) with subtle OLED halo
             pm = int(round(clamp(self.pm25_pos, C.PM25_MIN, C.PM25_MAX)))
             pm_hex = pm25_color_hex(pm, power=self.power, good_max=C.PM25_GOOD_MAX)
             if self.power and labels_a > 0.01:
