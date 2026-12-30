@@ -33,12 +33,21 @@ def float_from_y(y, top_y, bottom_y, lo, hi):
     return float(lo) + ratio * (float(hi) - float(lo))
 
 
-def pm25_from_fan(fan_pos, fan_min=0, fan_max=7, pm_min=20, pm_max=100):
-    """Map continuous fan position [fan_min..fan_max] smoothly to PM2.5 [20..100]."""
-    if fan_max == fan_min:
+def pm25_from_fan(fan_pos, fan_min=0, fan_max=7, pm_min=0, pm_max=100, step_per_fan=14):
+    """Map continuous fan position [0..7] smoothly to PM2.5 [0..100]: 0, 1*14..6*14 (84), 7->100."""
+    if fan_max <= fan_min:
         return float(pm_min)
-    ratio = clamp((float(fan_pos) - float(fan_min)) / (float(fan_max) - float(fan_min)), 0.0, 1.0)
-    return clamp(float(pm_min) + ratio * (float(pm_max) - float(pm_min)), float(pm_min), float(pm_max))
+    f = clamp(float(fan_pos), float(fan_min), float(fan_max))
+    if f <= float(fan_min):
+        return float(pm_min)
+    if f >= float(fan_max):
+        return float(pm_max)
+    penultimate = float(fan_max) - 1.0
+    if f <= penultimate:
+        return clamp(float(pm_min) + (f - float(fan_min)) * float(step_per_fan), float(pm_min), float(pm_max))
+    penultimate_val = clamp(float(pm_min) + (penultimate - float(fan_min)) * float(step_per_fan), float(pm_min), float(pm_max))
+    t = (f - penultimate) / max(float(fan_max) - penultimate, 1e-6)
+    return clamp(penultimate_val + t * (float(pm_max) - penultimate_val), float(pm_min), float(pm_max))
 
 
 def _smoothstep(edge0, edge1, x):
